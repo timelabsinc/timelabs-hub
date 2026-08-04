@@ -11,6 +11,7 @@ Continuity is transcript-based: the last 8 exchanges are prepended to each
 prompt, so the thread is shared and persistent across devices and people.
 """
 import html as html_mod
+import base64
 import glob
 import hashlib
 import hmac
@@ -61,6 +62,7 @@ REDDIT_MEDIA_TRASH = "/root/ops-dashboard/data/.reddit-media-trash"
 # photos: under /root so nginx can't reach it, served only through the
 # role-checked endpoint below.
 REFERENCE_MEDIA = "/root/ops-dashboard/data/reference-photos"
+GENERATED_IMAGE_DIR = "/root/ops-dashboard/data/generated-images"
 # Labs Drop's storage root — a separate service (drop_server.py, :8903) owns
 # this, but it's local disk on the same box, so copying a picked photo into
 # UPLOAD_DIR is a plain file copy rather than a round trip through Drop's own
@@ -112,6 +114,14 @@ REFERENCE_FETCH_TIMEOUT = 900
 # A reference is one post, not an album dump.
 REFERENCE_MAX_FETCHED_IMAGES = 4
 REFERENCE_MAX_IMAGE_BYTES = 12 * 1024 * 1024
+OPENAI_IMAGE_ENDPOINT = "https://api.openai.com/v1/images/generations"
+DEFAULT_OPENAI_IMAGE_MODEL = "gpt-image-2"
+OPENAI_IMAGE_SIZE = "1024x1024"
+OPENAI_IMAGE_QUALITY = "auto"
+OPENAI_IMAGE_FORMAT = "png"
+OPENAI_IMAGE_PROMPT_LIMIT = 2400
+OPENAI_IMAGE_TIMEOUT = 240
+IMAGE_LOCK = threading.BoundedSemaphore(1)
 INVOICE_INBOX = "/srv/timelabs-drop/Supplier Invoices"
 # Fast requests answer synchronously within the soft wait; anything longer keeps
 # running in a background thread (up to the hard cap) and lands in the thread
@@ -192,6 +202,7 @@ os.makedirs(UPLOAD_DIR, exist_ok=True)
 os.makedirs(ORDER_PHOTOS, exist_ok=True)
 os.makedirs(REDDIT_MEDIA, exist_ok=True)
 os.makedirs(REFERENCE_MEDIA, exist_ok=True)
+os.makedirs(GENERATED_IMAGE_DIR, exist_ok=True)
 os.makedirs(THEME_BACKUPS, exist_ok=True)
 
 
@@ -336,6 +347,135 @@ def _forget_upload(path, remove_data=False):
             os.remove(_upload_meta_path(path))
         except OSError:
             pass
+
+
+def _env_value(key):
+    value = os.environ.get(key)
+    if value:
+        return value.strip()
+    try:
+        with open(os.path.join(FS_ROOT, ".env")) as f:
+            for line in f:
+                raw = line.strip()
+                if not raw or raw.startswith("#") or "=" not in raw:
+                    continue
+                name, val = raw.split("=", 1)
+                if name.strip() == key:
+                    val = val.strip()
+                    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                        val = val[1:-1]
+                    return val.strip()
+    except OSError:
+        pass
+    return ""
+
+
+def _image_command_prompt(message):
+    msg = str(message or "").strip()
+    for command in ("/image", "/imagine"):
+        if msg.lower() == command:
+            return ""
+        if msg.lower().startswith(command + " "):
+            return msg[len(command):].strip()
+    return None
+
+
+def _generated_image_meta_path(image_id):
+    return os.path.join(GENERATED_IMAGE_DIR, image_id + ".json")
+
+
+def _store_generated_image(owner, session_id, prompt, image_bytes, output_format, model):
+    owner = (owner or "").strip().lower()
+    if not owner:
+        raise ValueError("an authenticated account is required")
+    if output_format not in ("png", "jpeg", "webp"):
+        output_format = OPENAI_IMAGE_FORMAT
+    if not image_bytes:
+        raise ValueError("OpenAI returned an empty image")
+    if shutil.disk_usage(GENERATED_IMAGE_DIR).free - len(image_bytes) < UPLOAD_MIN_FREE:
+        raise ValueError("image refused to protect the system disk reserve")
+    image_id = secrets.token_hex(16)
+    ext = ".jpg" if output_format == "jpeg" else "." + output_format
+    image_path = os.path.join(GENERATED_IMAGE_DIR, image_id + ext)
+    meta_path = _generated_image_meta_path(image_id)
+    tmp_image = image_path + f".{os.getpid()}.tmp"
+    tmp_meta = meta_path + f".{os.getpid()}.tmp"
+    meta = {
+        "owner": owner,
+        "session_id": int(session_id),
+        "prompt": str(prompt or "")[:OPENAI_IMAGE_PROMPT_LIMIT],
+        "model": model,
+        "format": output_format,
+        "file": os.path.basename(image_path),
+        "created": int(time.time()),
+    }
+    try:
+        with open(tmp_image, "xb") as out:
+            out.write(image_bytes)
+            out.flush()
+            os.fsync(out.fileno())
+        os.chmod(tmp_image, 0o600)
+        with open(tmp_meta, "x") as out:
+            json.dump(meta, out)
+            out.flush()
+            os.fsync(out.fileno())
+        os.chmod(tmp_meta, 0o600)
+        os.replace(tmp_image, image_path)
+        os.replace(tmp_meta, meta_path)
+        _fsync_directory(GENERATED_IMAGE_DIR)
+        return image_id, image_path
+    except Exception:
+        for path in (tmp_image, tmp_meta, image_path, meta_path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        raise
+
+
+def _openai_image(prompt):
+    api_key = _env_value("OPENAI_API_KEY")
+    if not api_key:
+        raise RuntimeError("OpenAI image generation is not configured. Add OPENAI_API_KEY to /root/ops-dashboard/.env and restart ops-agent-chat.")
+    model = _env_value("OPENAI_IMAGE_MODEL") or DEFAULT_OPENAI_IMAGE_MODEL
+    payload = {
+        "model": model,
+        "prompt": prompt[:OPENAI_IMAGE_PROMPT_LIMIT],
+        "size": OPENAI_IMAGE_SIZE,
+        "quality": OPENAI_IMAGE_QUALITY,
+        "output_format": OPENAI_IMAGE_FORMAT,
+        "n": 1,
+    }
+    req = urllib.request.Request(
+        OPENAI_IMAGE_ENDPOINT,
+        data=json.dumps(payload).encode(),
+        headers={
+            "Authorization": "Bearer " + api_key,
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=OPENAI_IMAGE_TIMEOUT) as response:
+            body = response.read(32 * 1024 * 1024)
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            err = json.loads(e.read(8192).decode(errors="replace"))
+            detail = ((err.get("error") or {}).get("message") or "")[:500]
+        except Exception:
+            pass
+        raise RuntimeError(detail or f"OpenAI image request failed ({e.code})")
+    except (urllib.error.URLError, TimeoutError) as e:
+        raise RuntimeError(f"OpenAI image request failed: {e}")
+    try:
+        data = json.loads(body.decode())
+        b64 = (data.get("data") or [{}])[0].get("b64_json")
+        if not b64:
+            raise ValueError("missing b64_json")
+        return base64.b64decode(b64), model
+    except (ValueError, TypeError, json.JSONDecodeError) as e:
+        raise RuntimeError(f"OpenAI returned an unreadable image response: {e}")
 
 
 def _persist_reddit_photos(post_id, photos):
@@ -2805,6 +2945,37 @@ def handle_model_command(session_id, message):
     return f"Model for this chat set to `{model}`" + (f" (provider `{provider}`)" if provider else "") + f".{extra}"
 
 
+def handle_image_command(session_id, message, actor):
+    """Handle '/image ...' through OpenAI's image model without a Hermes run."""
+    prompt = _image_command_prompt(message)
+    if prompt is None:
+        return None
+    prompt = re.sub(r"\s+", " ", prompt).strip()
+    if not prompt:
+        return "Use `/image` followed by the visual prompt you want to generate."
+    if len(prompt) > OPENAI_IMAGE_PROMPT_LIMIT:
+        return f"Keep image prompts under {OPENAI_IMAGE_PROMPT_LIMIT} characters."
+    if not IMAGE_LOCK.acquire(blocking=False):
+        return "An OpenAI image is already generating. Try again when it finishes."
+    try:
+        image_bytes, model = _openai_image(prompt)
+        image_id, _path = _store_generated_image(
+            actor, session_id, prompt, image_bytes, OPENAI_IMAGE_FORMAT, model)
+        url = f"/ops/agent/api/generated-image?id={image_id}"
+        hub_event("openai_image", f"Generated Command image with {model}", actor,
+                  app="command")
+        return (
+            f"Generated image with `{model}`.\n\n"
+            f"![Generated image]({url})\n\n"
+            f"[Open full image]({url})\n\n"
+            f"Prompt: {prompt}"
+        )
+    except Exception as e:
+        return f"OpenAI image generation failed: {e}"
+    finally:
+        IMAGE_LOCK.release()
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     def _json(self, status, payload):
         body = json.dumps(payload).encode()
@@ -3061,6 +3232,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             ).fetchall()
             conn.close()
             self._json(200, {"messages": [dict(r) for r in reversed(rows)]})
+            return
+        if path == "/generated-image":
+            self._handle_generated_image(query)
             return
         if path == "/references/list":
             self._handle_references_list(query)
@@ -9531,6 +9705,16 @@ footer{{margin-top:34px;color:var(--muted);font-size:12.5px;
         if not ensure_session(session_id, email):
             self._json(404, {"error": "no such conversation"})
             return
+        image_prompt = _image_command_prompt(message)
+        if image_prompt is not None:
+            if not self._admin_email():
+                self._json(403, {"error": "admins only"})
+                return
+            store(session_id, "user", message)
+            reply = handle_image_command(session_id, message, caller_email)
+            message_id = store(session_id, "agent", reply)
+            self._json(200, {"reply": reply, "message_id": message_id})
+            return
         # only accept paths our own /upload handed out (cap 8 per message)
         images = []
         for im in raw_images[:8]:
@@ -9698,6 +9882,52 @@ footer{{margin-top:34px;color:var(--muted);font-size:12.5px;
             self._json(200, {"path": path})
             return
         self._json(400, {"error": "no image field found"})
+
+    def _handle_generated_image(self, query):
+        """Serve a private OpenAI-generated image to its owner or an admin."""
+        if not self._has_tool("chat"):
+            self._json(403, {"error": "not available for this account"})
+            return
+        params = dict(urllib.parse.parse_qsl(query, keep_blank_values=True))
+        image_id = str(params.get("id") or "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{32}", image_id):
+            self._json(404, {"error": "not found"})
+            return
+        meta_path = _generated_image_meta_path(image_id)
+        try:
+            with open(meta_path) as f:
+                meta = json.load(f)
+            filename = os.path.basename(str(meta.get("file") or ""))
+            path = os.path.realpath(os.path.join(GENERATED_IMAGE_DIR, filename))
+            root = os.path.realpath(GENERATED_IMAGE_DIR) + os.sep
+            if not path.startswith(root) or not os.path.isfile(path):
+                raise FileNotFoundError
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            self._json(404, {"error": "not found"})
+            return
+        email = (self.headers.get("X-User-Email") or "").strip().lower()
+        owner = (meta.get("owner") or "").strip().lower()
+        if email not in ADMIN_EMAILS and owner != email:
+            self._json(404, {"error": "not found"})
+            return
+        ctype = {
+            "png": "image/png",
+            "jpeg": "image/jpeg",
+            "webp": "image/webp",
+        }.get(str(meta.get("format") or ""), "image/png")
+        try:
+            with open(path, "rb") as f:
+                body = f.read()
+        except OSError:
+            self._json(404, {"error": "not found"})
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "private, max-age=3600")
+        self.send_header("Content-Disposition", "inline")
+        self.end_headers()
+        self.wfile.write(body)
 
     def _handle_export_pdf(self):
         if not self._admin_email():

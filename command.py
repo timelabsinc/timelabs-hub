@@ -161,7 +161,8 @@ html,body{height:100%;overflow:hidden}
 .md pre code{padding:0;background:transparent}.block-copy{position:absolute;top:7px;right:7px;min-height:28px;border:1px solid var(--border);
   border-radius:7px;background:var(--card);color:var(--accent);font:inherit;font-size:10.5px;font-weight:750;padding:4px 8px;cursor:pointer}
 .md table{display:block;overflow:auto;border-collapse:collapse;margin:10px 0}.md th,.md td{border:1px solid var(--border);padding:6px 9px;text-align:left}
-.md a{color:var(--accent)}.msg-tools{display:flex;gap:5px;margin-top:10px;padding-top:9px;border-top:1px solid var(--border)}
+.md a{color:var(--accent)}.md img.md-image{display:block;max-width:min(100%,520px);max-height:520px;object-fit:contain;border:1px solid var(--border);
+  border-radius:10px;background:var(--bg);margin:10px 0}.msg-tools{display:flex;gap:5px;margin-top:10px;padding-top:9px;border-top:1px solid var(--border)}
 .msg-tools button{min-height:32px;border:0;background:none;color:var(--muted);font:inherit;font-size:11px;cursor:pointer;padding:5px 8px}
 .copy-all{font-weight:700}
 .msg-tools button:hover{color:var(--accent)}
@@ -209,11 +210,12 @@ html,body{height:100%;overflow:hidden}
   border-radius:8px;font-size:11px}.attachment img{width:28px;height:28px;border-radius:5px;object-fit:cover}
 .attachment button{border:0;background:none;color:var(--bad);cursor:pointer}
 .compose{max-width:900px;margin:0 auto;background:var(--card);border:1px solid var(--border);border-radius:14px;
-  box-shadow:var(--shadow-lg);padding:8px;display:grid;grid-template-columns:auto 1fr auto;align-items:end;gap:7px}
+  box-shadow:var(--shadow-lg);padding:8px;display:grid;grid-template-columns:auto auto 1fr auto;align-items:end;gap:7px}
 .compose:focus-within{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-bg),var(--shadow-lg)}
 .compose textarea{border:0;outline:0;resize:none;background:transparent;color:var(--ink);font:inherit;font-size:14px;
   line-height:1.45;padding:8px 4px;min-height:38px;max-height:150px}
-.compose button{width:38px;height:38px;border-radius:10px}.attach-btn{border:0;background:transparent;color:var(--muted)}
+.compose button{width:38px;height:38px;border-radius:10px}.attach-btn,.image-btn{border:0;background:transparent;color:var(--muted)}
+.image-btn:hover,.attach-btn:hover{background:var(--card-2);color:var(--accent)}
 .send-btn{border:0;background:var(--ink);color:var(--bg)}.send-btn:disabled{opacity:.4}
 .compose-note{max-width:900px;margin:6px auto 0;text-align:center;font-size:10.5px;color:var(--muted)}
 .context{overflow:auto;padding:13px}.context-block{margin-bottom:20px}.context h3{font-size:11px;text-transform:uppercase;
@@ -353,6 +355,7 @@ button:focus-visible,a:focus-visible,textarea:focus-visible{outline:2px solid va
       <div class="attachments" id="attachments"></div>
       <div class="compose">
         <button type="button" class="attach-btn" id="attachBtn" aria-label="Attach photos" title="Attach photos">＋</button>
+        <button type="button" class="image-btn" id="imageBtn" aria-label="Generate image" title="Generate image" hidden>✦</button>
         <input id="fileInput" type="file" accept="image/jpeg,image/png,image/webp" aria-label="Attach photos" multiple hidden>
         <textarea id="input" rows="1" placeholder="Ask Hermes anything…" aria-label="Command"></textarea>
         <button type="button" class="send-btn" id="sendBtn" aria-label="Send">↑</button>
@@ -420,7 +423,7 @@ button:focus-visible,a:focus-visible,textarea:focus-visible{outline:2px solid va
 <script>
 (function(){
 const API='/ops/agent/api', threadEl=document.getElementById('thread'), empty=document.getElementById('empty');
-const input=document.getElementById('input'), sendBtn=document.getElementById('sendBtn');
+const input=document.getElementById('input'), sendBtn=document.getElementById('sendBtn'), imageBtn=document.getElementById('imageBtn');
 const statusEl=document.getElementById('agentStatus'), sessionsEl=document.getElementById('sessions');
 const sessionViewbar=document.getElementById('sessionViewbar'),activeChatsBtn=document.getElementById('activeChatsBtn'),archivedChatsBtn=document.getElementById('archivedChatsBtn');
 const sessionMenu=document.getElementById('sessionMenu'),sessionArchiveAction=document.getElementById('sessionArchiveAction'),sessionDeleteAction=document.getElementById('sessionDeleteAction');
@@ -445,6 +448,7 @@ async function loadAccessMode(){
   let view='';try{view=new URLSearchParams(location.search).get('view_as')||''}catch(e){}
   let i=await api('/access/me'+(view?'?view_as='+encodeURIComponent(view):'')),creator=i.role==='creator';accessInfo=i;
   document.body.classList.toggle('creator-mode',creator);
+  if(imageBtn)imageBtn.hidden=creator||!i.admin;
   let ownerDesk=document.getElementById('ownerDesk');if(ownerDesk)ownerDesk.hidden=creator;
   document.getElementById('creatorWorkbar').hidden=!creator;
   document.getElementById('ownerContext').hidden=creator;
@@ -512,7 +516,8 @@ function focusComposer(){if(matchMedia('(pointer:coarse)').matches||document.vis
 let sid=getSessionFromUrl();
 function rememberSession(){remember('labs_command_session',sid);remember('tl_session',sid)}
 function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;')}
-function inline(s){return s.replace(/`([^`]+)`/g,'<code>$1</code>').replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>')
+function inline(s){return s.replace(/!\[([^\]]*)\]\((https?:[^)\s]+|\/[^)\s]+)\)/g,'<img class="md-image" src="$2" alt="$1">')
+ .replace(/`([^`]+)`/g,'<code>$1</code>').replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>')
  .replace(/\[([^\]]+)\]\((https?:[^)\s]+|\/[^)\s]+)\)/g,'<a href="$2" target="_blank" rel="noopener">$1</a>')}
 function md(src){let ls=esc(src).split('\n'),h='',i=0;while(i<ls.length){let l=ls[i];
  if(/^```/.test(l)){let b=[];i++;while(i<ls.length&&!/^```/.test(ls[i]))b.push(ls[i++]);i++;h+='<pre><code>'+b.join('\n')+'</code></pre>';continue}
@@ -626,6 +631,7 @@ async function upload(f){if(!f)return;if(attachments.length+uploading>=8){notice
  if(f.size>32*1024*1024){notice((f.name||'This image')+' is larger than 32 MB.',true);return}
  if(!/\.(jpe?g|png|webp)$/i.test(f.name||'')){let ext=(f.type||'').includes('png')?'.png':(f.type||'').includes('webp')?'.webp':'.jpg';f=new File([f],'pasted-'+Date.now()+ext,{type:f.type||'image/jpeg'})}
 let form=new FormData();form.append('image',f);uploading++;syncSendState();try{let d=await api('/upload',{method:'POST',body:form}),a={path:d.path,name:f.name,url:''};attachments.push(a);renderAttachments();let rd=new FileReader();rd.onload=e=>{a.url=e.target.result;renderAttachments()};rd.readAsDataURL(f)}catch(e){notice(e.message,true)}finally{uploading--;syncSendState()}}
+function prepareImagePrompt(){if(busy||uploading)return;let value=input.value.trim();if(value&&!/^\/(?:image|imagine)(\s|$)/i.test(value))input.value='/image '+value;else if(!value)input.value='/image ';autosize();input.focus();try{input.setSelectionRange(input.value.length,input.value.length)}catch(e){}}
 function renderAttachments(){attachEl.innerHTML='';attachments.forEach((a,i)=>{let c=document.createElement('div');c.className='attachment';c.innerHTML=(a.url?'<img src="'+a.url+'" alt="">':'')+'<span>'+esc(a.name)+'</span><button type="button" aria-label="Remove">×</button>';c.querySelector('button').onclick=()=>{attachments.splice(i,1);renderAttachments()};attachEl.appendChild(c)});if(document.body.classList.contains('creator-mode')){saveCreatorState();if(creatorState.mode==='guided'&&!creatorPlanning)renderCreator()}}
 async function loadEvents(){try{let d=await api('/events'),el=document.getElementById('events');el.innerHTML='';(d.events||[]).slice(0,8).forEach(x=>{let v=document.createElement('div');v.className='event';v.innerHTML='<b>'+esc((x.app||'Labs')+' · '+(x.kind||'activity').replace(/_/g,' '))+'</b><p>'+esc(x.detail||'')+'</p><time>'+esc((x.created_at||'').slice(0,16).replace('T',' '))+'</time>';el.appendChild(v)});if(!el.children.length)el.innerHTML='<div class="event"><p>No recent activity.</p></div>'}catch(e){}}
 function autosize(){input.style.height='auto';input.style.height=Math.min(input.scrollHeight,150)+'px'}
@@ -721,6 +727,7 @@ document.getElementById('creatorNewBtn').onclick=async()=>{attachments=[];input.
 document.getElementById('creatorDirectBtn').onclick=()=>{creatorState.mode=creatorState.mode==='guided'?'direct':'guided';saveCreatorState();renderCreator();focusComposer()};
 document.getElementById('creatorDraftBtn').onclick=draftCreatorNow;
 document.getElementById('attachBtn').onclick=()=>document.getElementById('fileInput').click();document.getElementById('fileInput').onchange=async e=>{for(let f of e.target.files)await upload(f);e.target.value=''};
+if(imageBtn)imageBtn.onclick=prepareImagePrompt;
 sendBtn.onclick=send;input.oninput=autosize;input.onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();send()}};
 document.addEventListener('paste',e=>{for(let x of (e.clipboardData&&e.clipboardData.items)||[])if(x.kind==='file'&&x.type.indexOf('image/')===0)upload(x.getAsFile())});
 document.addEventListener('dragover',e=>{e.preventDefault();composeWrap.classList.add('drag')});document.addEventListener('dragleave',e=>{if(!e.relatedTarget)composeWrap.classList.remove('drag')});document.addEventListener('drop',e=>{e.preventDefault();composeWrap.classList.remove('drag');for(let f of (e.dataTransfer&&e.dataTransfer.files)||[])if((f.type||'').indexOf('image/')===0)upload(f)});

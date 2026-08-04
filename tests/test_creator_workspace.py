@@ -174,6 +174,18 @@ class CreatorWorkspaceTests(unittest.TestCase):
         self.assertIn('elif path == "/session/rename"', server)
         self.assertIn('elif path == "/session/model"', server)
 
+    def test_command_has_admin_openai_image_generation(self):
+        command = (ROOT / "command.py").read_text(encoding="utf-8")
+        server = (ROOT / "agent_chat_server.py").read_text(encoding="utf-8")
+        self.assertIn('id="imageBtn"', command)
+        self.assertIn("prepareImagePrompt", command)
+        self.assertIn("md-image", command)
+        self.assertIn('DEFAULT_OPENAI_IMAGE_MODEL = "gpt-image-2"', server)
+        self.assertIn('OPENAI_IMAGE_ENDPOINT = "https://api.openai.com/v1/images/generations"', server)
+        self.assertIn("_image_command_prompt(message)", server)
+        self.assertIn('path == "/generated-image"', server)
+        self.assertIn("OPENAI_API_KEY", server)
+
 
 if __name__ == "__main__":
     unittest.main()
