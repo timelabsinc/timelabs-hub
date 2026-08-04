@@ -163,7 +163,7 @@ class CreatorWorkspaceTests(unittest.TestCase):
         for label in ("Open chat", "Rename chat", "Copy chat link",
                       "Claude Sonnet 4.6", "MiniMax M3", "Hermes Auto"):
             self.assertIn(label, command)
-        self.assertIn("ChatGPT</b><small>Not connected", command)
+        self.assertIn("ChatGPT Vision", command)
         self.assertIn("last_model", command)
         self.assertIn("/session/rename", command)
         self.assertIn("/session/model", command)
@@ -174,17 +174,18 @@ class CreatorWorkspaceTests(unittest.TestCase):
         self.assertIn('elif path == "/session/rename"', server)
         self.assertIn('elif path == "/session/model"', server)
 
-    def test_command_has_admin_openai_image_generation(self):
+    def test_command_has_openai_vision_content_route(self):
         command = (ROOT / "command.py").read_text(encoding="utf-8")
         server = (ROOT / "agent_chat_server.py").read_text(encoding="utf-8")
-        self.assertIn('id="imageBtn"', command)
-        self.assertIn("prepareImagePrompt", command)
-        self.assertIn("md-image", command)
-        self.assertIn('DEFAULT_OPENAI_IMAGE_MODEL = "gpt-image-2"', server)
-        self.assertIn('OPENAI_IMAGE_ENDPOINT = "https://api.openai.com/v1/images/generations"', server)
-        self.assertIn("_image_command_prompt(message)", server)
-        self.assertIn('path == "/generated-image"', server)
+        self.assertIn("ChatGPT Vision", command)
+        self.assertIn("openai_vision_configured", command)
+        self.assertIn('DEFAULT_OPENAI_VISION_MODEL = "gpt-5"', server)
+        self.assertIn('OPENAI_RESPONSES_ENDPOINT = "https://api.openai.com/v1/responses"', server)
+        self.assertIn('"type": "input_image"', server)
+        self.assertIn('provider == "openai"', server)
         self.assertIn("OPENAI_API_KEY", server)
+        self.assertNotIn("OPENAI_IMAGE_ENDPOINT", server)
+        self.assertNotIn("generated-image", server)
 
 
 if __name__ == "__main__":

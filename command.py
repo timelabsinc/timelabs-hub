@@ -305,7 +305,7 @@ button:focus-visible,a:focus-visible,textarea:focus-visible{outline:2px solid va
     <button type="button" class="session-engine-action" data-engine="claude" role="menuitem"><b>Claude Sonnet 4.6</b><small>Recommended for writing · connected</small></button>
     <button type="button" class="session-engine-action" data-engine="minimax" role="menuitem"><b>MiniMax M3</b><small>Connected alternative</small></button>
     <button type="button" class="session-engine-action" data-engine="auto" role="menuitem"><b>Hermes Auto</b><small>Let routing choose and fail over</small></button>
-    <button type="button" disabled><b>ChatGPT</b><small>Not connected to Hermes yet</small></button>
+    <button type="button" class="session-engine-action openai-engine-action" data-engine="openai" role="menuitem" disabled><b>ChatGPT Vision</b><small id="openaiEngineStatus">Not configured</small></button>
     <div class="session-menu-label">Danger zone</div>
     <button type="button" class="danger" id="sessionDeleteAction" role="menuitem">Delete permanently</button>
   </div>
@@ -355,7 +355,6 @@ button:focus-visible,a:focus-visible,textarea:focus-visible{outline:2px solid va
       <div class="attachments" id="attachments"></div>
       <div class="compose">
         <button type="button" class="attach-btn" id="attachBtn" aria-label="Attach photos" title="Attach photos">＋</button>
-        <button type="button" class="image-btn" id="imageBtn" aria-label="Generate image" title="Generate image" hidden>✦</button>
         <input id="fileInput" type="file" accept="image/jpeg,image/png,image/webp" aria-label="Attach photos" multiple hidden>
         <textarea id="input" rows="1" placeholder="Ask Hermes anything…" aria-label="Command"></textarea>
         <button type="button" class="send-btn" id="sendBtn" aria-label="Send">↑</button>
@@ -423,12 +422,13 @@ button:focus-visible,a:focus-visible,textarea:focus-visible{outline:2px solid va
 <script>
 (function(){
 const API='/ops/agent/api', threadEl=document.getElementById('thread'), empty=document.getElementById('empty');
-const input=document.getElementById('input'), sendBtn=document.getElementById('sendBtn'), imageBtn=document.getElementById('imageBtn');
+const input=document.getElementById('input'), sendBtn=document.getElementById('sendBtn');
 const statusEl=document.getElementById('agentStatus'), sessionsEl=document.getElementById('sessions');
 const sessionViewbar=document.getElementById('sessionViewbar'),activeChatsBtn=document.getElementById('activeChatsBtn'),archivedChatsBtn=document.getElementById('archivedChatsBtn');
 const sessionMenu=document.getElementById('sessionMenu'),sessionArchiveAction=document.getElementById('sessionArchiveAction'),sessionDeleteAction=document.getElementById('sessionDeleteAction');
 const sessionOpenAction=document.getElementById('sessionOpenAction'),sessionRenameAction=document.getElementById('sessionRenameAction'),sessionCopyLinkAction=document.getElementById('sessionCopyLinkAction');
 const sessionMenuTitle=document.getElementById('sessionMenuTitle'),sessionMenuEngine=document.getElementById('sessionMenuEngine'),currentEngineBtn=document.getElementById('currentEngineBtn');
+const openaiEngineButton=document.querySelector('.openai-engine-action'),openaiEngineStatus=document.getElementById('openaiEngineStatus');
 const attachEl=document.getElementById('attachments'), composeWrap=document.querySelector('.compose-wrap');
 const cmoContext=document.getElementById('cmoContext'), chatsTab=document.getElementById('chatsTab'), companyTab=document.getElementById('companyTab');
 const docModal=document.getElementById('docModal'), docTitle=document.getElementById('docTitle'), docBody=document.getElementById('docBody');
@@ -448,7 +448,7 @@ async function loadAccessMode(){
   let view='';try{view=new URLSearchParams(location.search).get('view_as')||''}catch(e){}
   let i=await api('/access/me'+(view?'?view_as='+encodeURIComponent(view):'')),creator=i.role==='creator';accessInfo=i;
   document.body.classList.toggle('creator-mode',creator);
-  if(imageBtn)imageBtn.hidden=creator||!i.admin;
+  if(openaiEngineButton){let ready=!!i.openai_vision_configured;openaiEngineButton.hidden=creator||!i.admin;openaiEngineButton.disabled=!ready||creator||!i.admin;if(openaiEngineStatus)openaiEngineStatus.textContent=ready?'Reads images · connected':'Add OPENAI_API_KEY on Labs OS'}
   let ownerDesk=document.getElementById('ownerDesk');if(ownerDesk)ownerDesk.hidden=creator;
   document.getElementById('creatorWorkbar').hidden=!creator;
   document.getElementById('ownerContext').hidden=creator;
@@ -559,9 +559,9 @@ function notice(text,bad){let n=document.createElement('div');n.className='notic
 async function api(path,opt){let r=await fetch(API+path,opt);let ct=r.headers.get('content-type')||'';
  if((r.status===401||r.status===403)&&ct.indexOf('application/json')<0){location.href='/oauth2/start?rd='+encodeURIComponent(location.pathname+location.search);throw new Error('Sign-in required')}
  let d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||('Request failed ('+r.status+')'));return d}
-function engineName(model,short){if(!model||model==='hermes-default')return short?'Auto':'Hermes Auto';if(model==='claude-sonnet-4-6')return short?'Claude 4.6':'Claude Sonnet 4.6';if(model==='MiniMax-M3')return 'MiniMax M3';return String(model)}
+function engineName(model,short){if(!model||model==='hermes-default')return short?'Auto':'Hermes Auto';if(model==='claude-sonnet-4-6')return short?'Claude 4.6':'Claude Sonnet 4.6';if(model==='MiniMax-M3')return 'MiniMax M3';if(model==='gpt-5')return 'ChatGPT Vision';return String(model)}
 function selectedEngine(s){return engineName(s&&s.preferred_model,false)}
-function engineKey(s){if(!s||!s.preferred_model)return'auto';if(s.preferred_model==='claude-sonnet-4-6')return'claude';if(s.preferred_model==='MiniMax-M3')return'minimax';return''}
+function engineKey(s){if(!s||!s.preferred_model)return'auto';if(s.preferred_model==='claude-sonnet-4-6')return'claude';if(s.preferred_model==='MiniMax-M3')return'minimax';if(s.preferred_model==='gpt-5')return'openai';return''}
 function syncEngineDisplay(s){let selected=selectedEngine(s),last=s&&s.last_model?engineName(s.last_model,false):'';currentEngineBtn.textContent=selected;currentEngineBtn.title='Selected: '+selected+(last?' · Last answer: '+last:'');currentEngineBtn.setAttribute('aria-label','Writing engine: '+selected+'. Change engine')}
 function closeSessionMenu(){sessionMenu.hidden=true;sessionMenuTarget=null}
 function openSessionMenu(s,trigger,x,y){if(!s)return;sessionMenuTarget=s;sessionMenuTitle.textContent=s.title;sessionMenuEngine.textContent='Selected: '+selectedEngine(s)+(s.last_model?' · Last answer: '+engineName(s.last_model,false):'');sessionArchiveAction.textContent=s.archived?'Restore chat':'Archive chat';sessionOpenAction.hidden=s.id===sid;
@@ -631,7 +631,6 @@ async function upload(f){if(!f)return;if(attachments.length+uploading>=8){notice
  if(f.size>32*1024*1024){notice((f.name||'This image')+' is larger than 32 MB.',true);return}
  if(!/\.(jpe?g|png|webp)$/i.test(f.name||'')){let ext=(f.type||'').includes('png')?'.png':(f.type||'').includes('webp')?'.webp':'.jpg';f=new File([f],'pasted-'+Date.now()+ext,{type:f.type||'image/jpeg'})}
 let form=new FormData();form.append('image',f);uploading++;syncSendState();try{let d=await api('/upload',{method:'POST',body:form}),a={path:d.path,name:f.name,url:''};attachments.push(a);renderAttachments();let rd=new FileReader();rd.onload=e=>{a.url=e.target.result;renderAttachments()};rd.readAsDataURL(f)}catch(e){notice(e.message,true)}finally{uploading--;syncSendState()}}
-function prepareImagePrompt(){if(busy||uploading)return;let value=input.value.trim();if(value&&!/^\/(?:image|imagine)(\s|$)/i.test(value))input.value='/image '+value;else if(!value)input.value='/image ';autosize();input.focus();try{input.setSelectionRange(input.value.length,input.value.length)}catch(e){}}
 function renderAttachments(){attachEl.innerHTML='';attachments.forEach((a,i)=>{let c=document.createElement('div');c.className='attachment';c.innerHTML=(a.url?'<img src="'+a.url+'" alt="">':'')+'<span>'+esc(a.name)+'</span><button type="button" aria-label="Remove">×</button>';c.querySelector('button').onclick=()=>{attachments.splice(i,1);renderAttachments()};attachEl.appendChild(c)});if(document.body.classList.contains('creator-mode')){saveCreatorState();if(creatorState.mode==='guided'&&!creatorPlanning)renderCreator()}}
 async function loadEvents(){try{let d=await api('/events'),el=document.getElementById('events');el.innerHTML='';(d.events||[]).slice(0,8).forEach(x=>{let v=document.createElement('div');v.className='event';v.innerHTML='<b>'+esc((x.app||'Labs')+' · '+(x.kind||'activity').replace(/_/g,' '))+'</b><p>'+esc(x.detail||'')+'</p><time>'+esc((x.created_at||'').slice(0,16).replace('T',' '))+'</time>';el.appendChild(v)});if(!el.children.length)el.innerHTML='<div class="event"><p>No recent activity.</p></div>'}catch(e){}}
 function autosize(){input.style.height='auto';input.style.height=Math.min(input.scrollHeight,150)+'px'}
@@ -727,7 +726,6 @@ document.getElementById('creatorNewBtn').onclick=async()=>{attachments=[];input.
 document.getElementById('creatorDirectBtn').onclick=()=>{creatorState.mode=creatorState.mode==='guided'?'direct':'guided';saveCreatorState();renderCreator();focusComposer()};
 document.getElementById('creatorDraftBtn').onclick=draftCreatorNow;
 document.getElementById('attachBtn').onclick=()=>document.getElementById('fileInput').click();document.getElementById('fileInput').onchange=async e=>{for(let f of e.target.files)await upload(f);e.target.value=''};
-if(imageBtn)imageBtn.onclick=prepareImagePrompt;
 sendBtn.onclick=send;input.oninput=autosize;input.onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();send()}};
 document.addEventListener('paste',e=>{for(let x of (e.clipboardData&&e.clipboardData.items)||[])if(x.kind==='file'&&x.type.indexOf('image/')===0)upload(x.getAsFile())});
 document.addEventListener('dragover',e=>{e.preventDefault();composeWrap.classList.add('drag')});document.addEventListener('dragleave',e=>{if(!e.relatedTarget)composeWrap.classList.remove('drag')});document.addEventListener('drop',e=>{e.preventDefault();composeWrap.classList.remove('drag');for(let f of (e.dataTransfer&&e.dataTransfer.files)||[])if((f.type||'').indexOf('image/')===0)upload(f)});
