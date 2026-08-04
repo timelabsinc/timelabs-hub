@@ -1,4 +1,6 @@
+import json
 import pathlib
+import subprocess
 import unittest
 from unittest import mock
 
@@ -10,6 +12,24 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
 class CreatorWorkspaceTests(unittest.TestCase):
+    def test_command_markdown_renders_nested_emphasis_and_rules(self):
+        source = (ROOT / "command.py").read_text(encoding="utf-8")
+        start = source.index("function esc(s)")
+        end = source.index("\nasync function copyText", start)
+        sample = ("**Option B - OpenRouter key (adds *more* top models):**\n"
+                  "Keep `*literal*` as code.\n\n---")
+        script = (source[start:end] + "\nprocess.stdout.write(md(" +
+                  json.dumps(sample) + "));\n")
+        rendered = subprocess.run(
+            ["node", "-e", script], check=True, capture_output=True,
+            text=True).stdout
+        self.assertIn(
+            "<strong>Option B - OpenRouter key (adds <em>more</em> top models):</strong>",
+            rendered)
+        self.assertIn("<code>*literal*</code>", rendered)
+        self.assertTrue(rendered.endswith("<hr>"))
+        self.assertNotIn("**Option B", rendered)
+
     def test_every_primary_channel_has_a_guided_interview(self):
         source = (ROOT / "command.py").read_text(encoding="utf-8")
         self.assertEqual(

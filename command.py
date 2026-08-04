@@ -160,6 +160,7 @@ html,body{height:100%;overflow:hidden}
   border:1px solid var(--border);padding:10px;border-radius:8px;white-space:pre-wrap}.msg .md pre{position:relative;padding:42px 10px 10px}.md code{font-size:.9em;background:var(--bg);padding:1px 4px;border-radius:4px}
 .md pre code{padding:0;background:transparent}.block-copy{position:absolute;top:7px;right:7px;min-height:28px;border:1px solid var(--border);
   border-radius:7px;background:var(--card);color:var(--accent);font:inherit;font-size:10.5px;font-weight:750;padding:4px 8px;cursor:pointer}
+.md hr{border:0;border-top:1px solid var(--border);margin:14px 0}
 .md table{display:block;overflow:auto;border-collapse:collapse;margin:10px 0}.md th,.md td{border:1px solid var(--border);padding:6px 9px;text-align:left}
 .md a{color:var(--accent)}.md img.md-image{display:block;max-width:min(100%,520px);max-height:520px;object-fit:contain;border:1px solid var(--border);
   border-radius:10px;background:var(--bg);margin:10px 0}.msg-tools{display:flex;gap:5px;margin-top:10px;padding-top:9px;border-top:1px solid var(--border)}
@@ -517,15 +518,26 @@ function focusComposer(){if(matchMedia('(pointer:coarse)').matches||document.vis
 let sid=getSessionFromUrl();
 function rememberSession(){remember('labs_command_session',sid);remember('tl_session',sid)}
 function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;')}
-function inline(s){return s.replace(/!\[([^\]]*)\]\((https?:[^)\s]+|\/[^)\s]+)\)/g,'<img class="md-image" src="$2" alt="$1">')
- .replace(/`([^`]+)`/g,'<code>$1</code>').replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>')
- .replace(/\[([^\]]+)\]\((https?:[^)\s]+|\/[^)\s]+)\)/g,'<a href="$2" target="_blank" rel="noopener">$1</a>')}
+function inline(s){let stash=[],hold=html=>'\u001f'+(stash.push(html)-1)+'\u001f';
+ s=s.replace(/`([^`\n]+)`/g,(all,code)=>hold('<code>'+code+'</code>'))
+  .replace(/!\[([^\]]*)\]\((https?:[^)\s]+|\/[^)\s]+)\)/g,(all,alt,url)=>hold('<img class="md-image" src="'+url+'" alt="'+alt+'">'))
+  .replace(/\[([^\]]+)\]\((https?:[^)\s]+|\/[^)\s]+)\)/g,(all,label,url)=>hold('<a href="'+url+'" target="_blank" rel="noopener">'+label+'</a>'));
+ s=s.replace(/\*\*\*([^\n]+?)\*\*\*/g,'<strong><em>$1</em></strong>')
+  .replace(/___([^\n]+?)___/g,'<strong><em>$1</em></strong>')
+  .replace(/\*\*([^\n]+?)\*\*/g,'<strong>$1</strong>')
+  .replace(/__([^\n]+?)__/g,'<strong>$1</strong>')
+  .replace(/(^|[\s(>])\*([^*\n]+?)\*(?=$|[\s.,!?;:)<])/g,'$1<em>$2</em>')
+  .replace(/(^|[\s(>])_([^_\n]+?)_(?=$|[\s.,!?;:)<])/g,'$1<em>$2</em>')
+  .replace(/~~([^~\n]+?)~~/g,'<del>$1</del>');
+ return s.replace(/\u001f(\d+)\u001f/g,(all,index)=>stash[Number(index)])}
+function mdRule(s){return /^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(s)}
 function md(src){let ls=esc(src).split('\n'),h='',i=0;while(i<ls.length){let l=ls[i];
  if(/^```/.test(l)){let b=[];i++;while(i<ls.length&&!/^```/.test(ls[i]))b.push(ls[i++]);i++;h+='<pre><code>'+b.join('\n')+'</code></pre>';continue}
+ if(mdRule(l)){h+='<hr>';i++;continue}
  if(!l.trim()){i++;continue}if(/^#{1,3}\s/.test(l)){let n=l.match(/^#+/)[0].length;h+='<h'+n+'>'+inline(l.replace(/^#+\s*/,''))+'</h'+n+'>';i++;continue}
  if(/^\s*([-*]|\d+\.)\s+/.test(l)){let o=/^\s*\d+\./.test(l),a=[];while(i<ls.length&&/^\s*([-*]|\d+\.)\s+/.test(ls[i]))a.push('<li>'+inline(ls[i++].replace(/^\s*([-*]|\d+\.)\s+/,''))+'</li>');h+=(o?'<ol>':'<ul>')+a.join('')+(o?'</ol>':'</ul>');continue}
  if(/\|/.test(l)&&i+1<ls.length&&/^\s*\|?[\s:|-]+\|/.test(ls[i+1])){let row=x=>x.replace(/^\s*\|/,'').replace(/\|\s*$/,'').split('|').map(x=>inline(x.trim()));let hd=row(l);i+=2;let b=[];while(i<ls.length&&/\|/.test(ls[i]))b.push(row(ls[i++]));h+='<table><thead><tr>'+hd.map(x=>'<th>'+x+'</th>').join('')+'</tr></thead><tbody>'+b.map(r=>'<tr>'+r.map(x=>'<td>'+x+'</td>').join('')+'</tr>').join('')+'</tbody></table>';continue}
- let b=[l];i++;while(i<ls.length&&ls[i].trim()&&!/^(#{1,3}\s|```|\s*([-*]|\d+\.)\s)/.test(ls[i]))b.push(ls[i++]);h+='<p>'+inline(b.join('<br>'))+'</p>'}return h}
+ let b=[l];i++;while(i<ls.length&&ls[i].trim()&&!mdRule(ls[i])&&!/^(#{1,3}\s|```|\s*([-*]|\d+\.)\s)/.test(ls[i]))b.push(ls[i++]);h+='<p>'+inline(b.join('<br>'))+'</p>'}return h}
 async function copyText(value){
  try{await navigator.clipboard.writeText(value);return true}catch(e){
   let t=document.createElement('textarea');t.value=value;t.style.position='fixed';t.style.opacity='0';document.body.appendChild(t);t.select();
