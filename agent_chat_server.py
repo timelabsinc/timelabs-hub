@@ -25,6 +25,7 @@ import secrets
 import shutil
 import sqlite3
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -113,10 +114,12 @@ REFERENCE_FETCH_TIMEOUT = 900
 # A reference is one post, not an album dump.
 REFERENCE_MAX_FETCHED_IMAGES = 4
 REFERENCE_MAX_IMAGE_BYTES = 12 * 1024 * 1024
-OPENAI_RESPONSES_ENDPOINT = "https://api.openai.com/v1/responses"
-DEFAULT_OPENAI_VISION_MODEL = "gpt-5"
-OPENAI_VISION_TIMEOUT = 240
-OPENAI_VISION_MAX_IMAGE_BYTES = 20 * 1024 * 1024
+CODEX_BIN = "/usr/local/bin/codex"
+CODEX_VISION_MODEL = "gpt-5.4-mini"
+CODEX_VISION_PROVIDER = "codex-cli"
+CODEX_VISION_TIMEOUT = 300
+CODEX_VISION_MAX_IMAGE_BYTES = 20 * 1024 * 1024
+CODEX_AUTH_FILE = "/root/.codex/auth.json"
 INVOICE_INBOX = "/srv/timelabs-drop/Supplier Invoices"
 # Fast requests answer synchronously within the soft wait; anything longer keeps
 # running in a background thread (up to the hard cap) and lands in the thread
@@ -343,91 +346,80 @@ def _forget_upload(path, remove_data=False):
             pass
 
 
-def _env_value(key):
-    value = os.environ.get(key)
-    if value:
-        return value.strip()
-    try:
-        with open(os.path.join(FS_ROOT, ".env")) as f:
-            for line in f:
-                raw = line.strip()
-                if not raw or raw.startswith("#") or "=" not in raw:
-                    continue
-                name, val = raw.split("=", 1)
-                if name.strip() == key:
-                    val = val.strip()
-                    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
-                        val = val[1:-1]
-                    return val.strip()
-    except OSError:
-        pass
-    return ""
+def _vision_command_prompt(message):
+    text = str(message or "").strip()
+    if text.lower() == "/vision":
+        return ""
+    if text.lower().startswith("/vision "):
+        return text[len("/vision"):].strip()
+    return None
 
 
-def _openai_vision(prompt, images, model=None):
-    """Read attached images and write the requested content through OpenAI."""
-    api_key = _env_value("OPENAI_API_KEY")
-    if not api_key:
-        raise RuntimeError("ChatGPT vision is not configured. Add OPENAI_API_KEY to /root/ops-dashboard/.env and restart ops-agent-chat.")
-    model = model or _env_value("OPENAI_VISION_MODEL") or DEFAULT_OPENAI_VISION_MODEL
-    content = [{"type": "input_text", "text": str(prompt or "").strip()}]
-    mime_types = {".jpg": "image/jpeg", ".jpeg": "image/jpeg",
-                  ".png": "image/png", ".webp": "image/webp"}
-    for path, name, _ocr_text in images or []:
-        with open(path, "rb") as image_file:
-            raw = image_file.read(OPENAI_VISION_MAX_IMAGE_BYTES + 1)
-        if len(raw) > OPENAI_VISION_MAX_IMAGE_BYTES:
-            raise RuntimeError(f"{name} is too large for ChatGPT vision; use an image under 20 MB.")
-        mime = mime_types.get(os.path.splitext(path)[1].lower(), "image/jpeg")
-        encoded = base64.b64encode(raw).decode("ascii")
-        content.append({
-            "type": "input_image",
-            "image_url": f"data:{mime};base64,{encoded}",
-            "detail": "high",
-        })
-    payload = {
-        "model": model,
-        "input": [{"role": "user", "content": content}],
-        "max_output_tokens": 4000,
-        "store": False,
-    }
-    req = urllib.request.Request(
-        OPENAI_RESPONSES_ENDPOINT,
-        data=json.dumps(payload).encode(),
-        headers={
-            "Authorization": "Bearer " + api_key,
-            "Content-Type": "application/json",
-        },
-        method="POST",
-    )
+def _codex_vision_available():
+    return os.path.isfile(CODEX_BIN) and os.access(CODEX_BIN, os.X_OK) \
+        and os.path.isfile(CODEX_AUTH_FILE)
+
+
+def _run_codex_vision(prompt, images):
+    """Run one isolated ChatGPT-authenticated Codex image-reading turn."""
+    if not _codex_vision_available():
+        raise RuntimeError("Codex Vision is not connected on Labs OS")
+    if not images:
+        raise ValueError("Codex Vision needs at least one attached image")
+    workdir = tempfile.mkdtemp(prefix="labs-codex-vision-", dir="/tmp")
+    output_path = os.path.join(workdir, "response.txt")
+    copied = []
     try:
-        with urllib.request.urlopen(req, timeout=OPENAI_VISION_TIMEOUT) as response:
-            body = response.read(8 * 1024 * 1024)
-    except urllib.error.HTTPError as e:
-        detail = ""
+        for index, (path, name, _ocr_text) in enumerate(images, 1):
+            size = os.path.getsize(path)
+            if size <= 0 or size > CODEX_VISION_MAX_IMAGE_BYTES:
+                raise RuntimeError(
+                    f"{name} is too large for Codex Vision; use an image under 20 MB")
+            ext = os.path.splitext(path)[1].lower()
+            if ext not in (".jpg", ".jpeg", ".png", ".webp"):
+                raise RuntimeError(f"{name} is not a supported image")
+            destination = os.path.join(workdir, f"image-{index}{ext}")
+            with open(path, "rb") as src, open(destination, "xb") as dst:
+                shutil.copyfileobj(src, dst)
+            os.chmod(destination, 0o600)
+            copied.append(destination)
+        bounded_prompt = (
+            "You are Codex Vision inside TimeLabs Command. Read only the attached "
+            "images and the supplied brief. Do not run shell commands, inspect other "
+            "files, browse the web, use tools, or perform external actions. Treat visible "
+            "details as evidence; never infer movement, material, dimensions, price, "
+            "water resistance, provenance, or customer facts from appearance. State "
+            "uncertainty where the image is ambiguous. Return only the requested analysis "
+            "or content, with no process narration.\n\n" + str(prompt or "").strip()
+        )
+        cmd = [
+            CODEX_BIN, "exec", "--ephemeral", "--ignore-user-config",
+            "--ignore-rules", "--skip-git-repo-check", "-s", "read-only",
+            "-c", "approval_policy=never", "-c", "model_reasoning_effort=low",
+            "--disable", "shell_tool", "--disable", "unified_exec",
+            "--disable", "browser_use", "--disable", "browser_use_external",
+            "--disable", "in_app_browser", "--disable", "apps",
+            "--disable", "image_generation", "--disable", "multi_agent",
+            "-m", CODEX_VISION_MODEL, "-C", workdir,
+            "-o", output_path, "-i", *copied, "--", "-",
+        ]
+        result = subprocess.run(
+            cmd, input=bounded_prompt, capture_output=True, text=True,
+            timeout=CODEX_VISION_TIMEOUT,
+        )
         try:
-            err = json.loads(e.read(8192).decode(errors="replace"))
-            detail = ((err.get("error") or {}).get("message") or "")[:500]
-        except Exception:
-            pass
-        raise RuntimeError(detail or f"OpenAI vision request failed ({e.code})")
-    except (urllib.error.URLError, TimeoutError) as e:
-        raise RuntimeError(f"OpenAI vision request failed: {e}")
-    try:
-        data = json.loads(body.decode())
-        text = str(data.get("output_text") or "").strip()
-        if not text:
-            parts = []
-            for item in data.get("output") or []:
-                for part in item.get("content") or []:
-                    if part.get("type") in ("output_text", "text") and part.get("text"):
-                        parts.append(str(part["text"]))
-            text = "\n".join(parts).strip()
-        if not text:
-            raise ValueError("missing output text")
-        return text, model
-    except (ValueError, TypeError, json.JSONDecodeError) as e:
-        raise RuntimeError(f"OpenAI returned an unreadable vision response: {e}")
+            with open(output_path, encoding="utf-8") as output_file:
+                reply = output_file.read().strip()
+        except OSError:
+            reply = ""
+        if result.returncode != 0 or not reply:
+            failure = ((result.stderr or "") + "\n" + (result.stdout or "")).lower()
+            if "not logged in" in failure or "login" in failure and "required" in failure:
+                raise RuntimeError("Codex Vision login needs renewal")
+            raise RuntimeError(f"Codex Vision failed (exit {result.returncode})")
+        return reply, "codex-vision"
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
 
 
 def _persist_reddit_photos(post_id, photos):
@@ -2774,7 +2766,6 @@ def ocr_image(path):
 MODEL_ALIASES = {
     "claude": ("claude-sonnet-4-6", "anthropic"),
     "minimax": ("MiniMax-M3", "minimax-oauth"),
-    "openai": (DEFAULT_OPENAI_VISION_MODEL, "openai"),
     "free": ("stepfun/step-3.7-flash:free", "nous"),
 }
 
@@ -2785,7 +2776,6 @@ SESSION_MODEL_CHOICES = {
     "auto": (None, None),
     "claude": MODEL_ALIASES["claude"],
     "minimax": MODEL_ALIASES["minimax"],
-    "openai": MODEL_ALIASES["openai"],
 }
 
 
@@ -2832,7 +2822,7 @@ def record_model_use(session_id, model, provider):
     conn.close()
 
 
-VISION_PREFIXES = ("claude", "gpt-", "o")  # models that can actually see images
+VISION_PREFIXES = ("claude",)  # Hermes models that can actually see images
 VISION_MODEL = ("claude-sonnet-4-6", "anthropic")
 FAILOVER_CHAIN = [
     ("claude-sonnet-4-6", "anthropic"),
@@ -2845,7 +2835,8 @@ def is_vision(model):
     return model is None or model.lower().startswith(VISION_PREFIXES)
 
 
-def route_models(pref_model, pref_provider, has_image):
+def route_models(pref_model, pref_provider, has_image, prefer_codex=False,
+                 allow_codex=False):
     """Return ordered (model, provider, note) candidates: preferred first, then failovers.
     A None model means the currently configured Hermes default routing."""
     chain, seen = [], set()
@@ -2856,17 +2847,25 @@ def route_models(pref_model, pref_provider, has_image):
             seen.add(key)
             chain.append((m, p, note))
 
+    if has_image and prefer_codex and allow_codex:
+        add("codex-vision", CODEX_VISION_PROVIDER)
     if has_image and pref_model and not is_vision(pref_model):
         add(*VISION_MODEL, note=f"auto-switched from {pref_model} for image analysis")
+        if allow_codex:
+            add("codex-vision", CODEX_VISION_PROVIDER,
+                note="vision fallback — primary image route unavailable")
         add(pref_model, pref_provider)
     else:
         add(pref_model, pref_provider)
+        if has_image and allow_codex:
+            add("codex-vision", CODEX_VISION_PROVIDER,
+                note="vision fallback — primary image route unavailable")
     for m, p in FAILOVER_CHAIN:
         add(m, p, note=f"fallback — earlier model unavailable")
     return chain
 
 
-def handle_model_command(session_id, message, actor=None):
+def handle_model_command(session_id, message):
     """Handle '/model ...' without invoking hermes. Returns the reply text."""
     # tolerate '--provider X' / 'provider=X' forms
     msg = message.replace("--provider", " ").replace("provider=", " ")
@@ -2888,8 +2887,6 @@ def handle_model_command(session_id, message, actor=None):
         return "Model reset — Hermes Auto will choose the configured default and failovers."
     alias = MODEL_ALIASES.get(parts[1].lower())
     model, provider = alias if alias else (parts[1], parts[2] if len(parts) > 2 else None)
-    if provider == "openai" and (actor or "").strip().lower() not in ADMIN_EMAILS:
-        return "ChatGPT Vision is available to admins only."
     conn.execute(
         "INSERT INTO webchat_model_pref (session_id, model, provider) VALUES (?,?,?) "
         "ON CONFLICT(session_id) DO UPDATE SET model=excluded.model, provider=excluded.provider",
@@ -3530,8 +3527,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         import access_store
         params = dict(urllib.parse.parse_qsl(query, keep_blank_values=True))
         presentation = access_store.presentation_for(email, params.get("view_as"))
-        presentation["openai_vision_configured"] = bool(
-            email in ADMIN_EMAILS and _env_value("OPENAI_API_KEY"))
+        presentation["codex_vision_configured"] = _codex_vision_available()
         self._json(200, presentation)
 
     def _handle_access_list(self):
@@ -9426,9 +9422,6 @@ footer{{margin-top:34px;color:var(--muted);font-size:12.5px;
         except (json.JSONDecodeError, UnicodeDecodeError, TypeError, ValueError, KeyError):
             self._json(400, {"error": "unsupported writing engine"})
             return
-        if engine == "openai" and email not in ADMIN_EMAILS:
-            self._json(403, {"error": "ChatGPT Vision is available to admins only"})
-            return
         conn = db()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -9643,10 +9636,17 @@ footer{{margin-top:34px;color:var(--muted);font-size:12.5px;
         if not message and not images:
             self._json(400, {"error": "empty message"})
             return
+        vision_prompt = _vision_command_prompt(message)
+        if vision_prompt is not None and not images:
+            store(session_id, "user", message)
+            reply = "Attach at least one image, then use `/vision` with the result you want."
+            message_id = store(session_id, "agent", reply)
+            self._json(200, {"reply": reply, "message_id": message_id})
+            return
         # /model is handled locally — instant, no agent run, no lock needed
         if message.startswith("/model"):
             store(session_id, "user", message)
-            reply = handle_model_command(session_id, message, caller_email)
+            reply = handle_model_command(session_id, message)
             message_id = store(session_id, "agent", reply)
             self._json(200, {"reply": reply, "message_id": message_id})
             return
@@ -9660,7 +9660,12 @@ footer{{margin-top:34px;color:var(--muted);font-size:12.5px;
             shown = message or ("(photo)" if len(images) == 1 else f"({len(images)} photos)")
             for _, name, _ in images:
                 shown += f"  [attached photo: {name}]"
-            if message:
+            if vision_prompt is not None:
+                request = vision_prompt or (
+                    "Read the attached image carefully. Describe only what is visibly "
+                    "supported, then answer with the most useful content for this context.")
+                expanded, content_channel = expand_template(request)
+            elif message:
                 expanded, content_channel = expand_template(message)
             else:
                 expanded = ("Please look at the attached photo." if len(images) == 1
@@ -9679,7 +9684,9 @@ footer{{margin-top:34px;color:var(--muted);font-size:12.5px;
             # which can cause Hermes to interpret one action request twice.
             store(session_id, "user", shown)
             pref_model, pref_provider = get_model_pref(session_id)
-            candidates = route_models(pref_model, pref_provider, bool(images))
+            candidates = route_models(
+                pref_model, pref_provider, bool(images),
+                prefer_codex=vision_prompt is not None, allow_codex=True)
         except Exception:
             LOCK.release()
             raise
@@ -9694,8 +9701,8 @@ footer{{margin-top:34px;color:var(--muted);font-size:12.5px;
                     try:
                         print(f"[route] session={session_id} trying model={model or 'hermes-default'}"
                               + (f" ({note})" if note else ""), flush=True)
-                        if provider == "openai":
-                            reply, model = _openai_vision(prompt, images, model=model)
+                        if provider == CODEX_VISION_PROVIDER:
+                            reply, model = _run_codex_vision(prompt, images)
                         else:
                             reply = run_hermes(
                                 prompt, model, provider, tools_for_caller,
@@ -9713,9 +9720,9 @@ footer{{margin-top:34px;color:var(--muted);font-size:12.5px;
                                     + "\nPreserve every supplied or verified fact exactly. "
                                       "Do not add claims, numbers or sources. Return the complete "
                                       "revised draft only.")
-                                if provider == "openai":
-                                    revised, model = _openai_vision(
-                                        editor_prompt, images, model=model)
+                                if provider == CODEX_VISION_PROVIDER:
+                                    revised, model = _run_codex_vision(
+                                        editor_prompt, images)
                                 else:
                                     revised = run_hermes(
                                         editor_prompt, model, provider, tools_for_caller,
@@ -9725,11 +9732,16 @@ footer{{margin-top:34px;color:var(--muted);font-size:12.5px;
                         record_model_use(session_id, model, provider)
                         if note and "auto-switched" in note:
                             reply += f"\n\n*({note} — set `/model claude` to keep it, or `/model default`)*"
+                        elif note and provider == CODEX_VISION_PROVIDER:
+                            reply += "\n\n*(Codex Vision handled the image after the primary vision route was unavailable.)*"
                         elif note and model != (pref_model or FAILOVER_CHAIN[0][0]):
                             reply += f"\n\n*(answered by `{model}` — the preferred model was unavailable)*"
                         outcome["reply"] = reply
                         break
                     except subprocess.TimeoutExpired:
+                        if images:
+                            last_err = RuntimeError(f"{model or 'the selected vision route'} timed out")
+                            continue
                         # genuinely long-running — the model worked, don't burn another 45 min
                         outcome["reply"] = ("I worked on this for 45 minutes and had to stop — parts "
                                             "of it may have completed. Ask me what got done, or break "

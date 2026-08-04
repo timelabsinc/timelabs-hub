@@ -305,7 +305,8 @@ button:focus-visible,a:focus-visible,textarea:focus-visible{outline:2px solid va
     <button type="button" class="session-engine-action" data-engine="claude" role="menuitem"><b>Claude Sonnet 4.6</b><small>Recommended for writing · connected</small></button>
     <button type="button" class="session-engine-action" data-engine="minimax" role="menuitem"><b>MiniMax M3</b><small>Connected alternative</small></button>
     <button type="button" class="session-engine-action" data-engine="auto" role="menuitem"><b>Hermes Auto</b><small>Let routing choose and fail over</small></button>
-    <button type="button" class="session-engine-action openai-engine-action" data-engine="openai" role="menuitem" disabled><b>ChatGPT Vision</b><small id="openaiEngineStatus">Not configured</small></button>
+    <div class="session-menu-label">Vision tool</div>
+    <button type="button" id="codexVisionAction" role="menuitem" disabled><b>Codex Vision</b><small id="codexVisionStatus">Checking ChatGPT connection</small></button>
     <div class="session-menu-label">Danger zone</div>
     <button type="button" class="danger" id="sessionDeleteAction" role="menuitem">Delete permanently</button>
   </div>
@@ -428,7 +429,7 @@ const sessionViewbar=document.getElementById('sessionViewbar'),activeChatsBtn=do
 const sessionMenu=document.getElementById('sessionMenu'),sessionArchiveAction=document.getElementById('sessionArchiveAction'),sessionDeleteAction=document.getElementById('sessionDeleteAction');
 const sessionOpenAction=document.getElementById('sessionOpenAction'),sessionRenameAction=document.getElementById('sessionRenameAction'),sessionCopyLinkAction=document.getElementById('sessionCopyLinkAction');
 const sessionMenuTitle=document.getElementById('sessionMenuTitle'),sessionMenuEngine=document.getElementById('sessionMenuEngine'),currentEngineBtn=document.getElementById('currentEngineBtn');
-const openaiEngineButton=document.querySelector('.openai-engine-action'),openaiEngineStatus=document.getElementById('openaiEngineStatus');
+const codexVisionAction=document.getElementById('codexVisionAction'),codexVisionStatus=document.getElementById('codexVisionStatus');
 const attachEl=document.getElementById('attachments'), composeWrap=document.querySelector('.compose-wrap');
 const cmoContext=document.getElementById('cmoContext'), chatsTab=document.getElementById('chatsTab'), companyTab=document.getElementById('companyTab');
 const docModal=document.getElementById('docModal'), docTitle=document.getElementById('docTitle'), docBody=document.getElementById('docBody');
@@ -448,7 +449,7 @@ async function loadAccessMode(){
   let view='';try{view=new URLSearchParams(location.search).get('view_as')||''}catch(e){}
   let i=await api('/access/me'+(view?'?view_as='+encodeURIComponent(view):'')),creator=i.role==='creator';accessInfo=i;
   document.body.classList.toggle('creator-mode',creator);
-  if(openaiEngineButton){let ready=!!i.openai_vision_configured;openaiEngineButton.hidden=creator||!i.admin;openaiEngineButton.disabled=!ready||creator||!i.admin;if(openaiEngineStatus)openaiEngineStatus.textContent=ready?'Reads images · connected':'Add OPENAI_API_KEY on Labs OS'}
+  if(codexVisionAction){let ready=!!i.codex_vision_configured;codexVisionAction.disabled=!ready;if(codexVisionStatus)codexVisionStatus.textContent=ready?'ChatGPT connected · gpt-5.4-mini':'ChatGPT login needs attention'}
   let ownerDesk=document.getElementById('ownerDesk');if(ownerDesk)ownerDesk.hidden=creator;
   document.getElementById('creatorWorkbar').hidden=!creator;
   document.getElementById('ownerContext').hidden=creator;
@@ -559,9 +560,9 @@ function notice(text,bad){let n=document.createElement('div');n.className='notic
 async function api(path,opt){let r=await fetch(API+path,opt);let ct=r.headers.get('content-type')||'';
  if((r.status===401||r.status===403)&&ct.indexOf('application/json')<0){location.href='/oauth2/start?rd='+encodeURIComponent(location.pathname+location.search);throw new Error('Sign-in required')}
  let d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||('Request failed ('+r.status+')'));return d}
-function engineName(model,short){if(!model||model==='hermes-default')return short?'Auto':'Hermes Auto';if(model==='claude-sonnet-4-6')return short?'Claude 4.6':'Claude Sonnet 4.6';if(model==='MiniMax-M3')return 'MiniMax M3';if(model==='gpt-5')return 'ChatGPT Vision';return String(model)}
+function engineName(model,short){if(!model||model==='hermes-default')return short?'Auto':'Hermes Auto';if(model==='claude-sonnet-4-6')return short?'Claude 4.6':'Claude Sonnet 4.6';if(model==='MiniMax-M3')return 'MiniMax M3';if(model==='codex-vision')return 'Codex Vision';return String(model)}
 function selectedEngine(s){return engineName(s&&s.preferred_model,false)}
-function engineKey(s){if(!s||!s.preferred_model)return'auto';if(s.preferred_model==='claude-sonnet-4-6')return'claude';if(s.preferred_model==='MiniMax-M3')return'minimax';if(s.preferred_model==='gpt-5')return'openai';return''}
+function engineKey(s){if(!s||!s.preferred_model)return'auto';if(s.preferred_model==='claude-sonnet-4-6')return'claude';if(s.preferred_model==='MiniMax-M3')return'minimax';return''}
 function syncEngineDisplay(s){let selected=selectedEngine(s),last=s&&s.last_model?engineName(s.last_model,false):'';currentEngineBtn.textContent=selected;currentEngineBtn.title='Selected: '+selected+(last?' · Last answer: '+last:'');currentEngineBtn.setAttribute('aria-label','Writing engine: '+selected+'. Change engine')}
 function closeSessionMenu(){sessionMenu.hidden=true;sessionMenuTarget=null}
 function openSessionMenu(s,trigger,x,y){if(!s)return;sessionMenuTarget=s;sessionMenuTitle.textContent=s.title;sessionMenuEngine.textContent='Selected: '+selectedEngine(s)+(s.last_model?' · Last answer: '+engineName(s.last_model,false):'');sessionArchiveAction.textContent=s.archived?'Restore chat':'Archive chat';sessionOpenAction.hidden=s.id===sid;
@@ -605,6 +606,7 @@ async function manageSession(action){let target=sessionMenuTarget;if(!target)ret
 async function renameSession(){let target=sessionMenuTarget;if(!target)return;let title=prompt('Rename chat',target.title);if(title===null)return;title=title.trim();if(!title){notice('Chat name cannot be empty.',true);return}closeSessionMenu();try{await api('/session/rename',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:target.id,title:title})});await loadSessions()}catch(e){notice(e.message,true)}}
 async function copySessionLink(){let target=sessionMenuTarget;if(!target)return;let url=new URL(location.href);url.searchParams.set('session',target.id);closeSessionMenu();if(await copyText(url.toString()))notice('Chat link copied.',false);else notice('Could not copy the chat link.',true)}
 async function setSessionEngine(engine){let target=sessionMenuTarget;if(!target)return;closeSessionMenu();try{await api('/session/model',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:target.id,engine:engine})});await loadSessions();notice('Writing engine set to '+selectedEngine(allSessions.find(s=>s.id===target.id))+'. It applies to the next message.',false)}catch(e){notice(e.message,true)}}
+async function prepareCodexVision(){let target=sessionMenuTarget;closeSessionMenu();if(busy||uploading){notice('Wait for the current task or upload to finish.',false);return}if(target&&target.id!==sid)await switchSession(target.id);if(document.body.classList.contains('creator-mode')&&creatorState.mode!=='direct'){creatorState.mode='direct';saveCreatorState();renderCreator()}let value=input.value.trim();if(!/^\/vision(?:\s|$)/i.test(value))input.value='/vision'+(value?' '+value:' ');autosize();focusComposer()}
 async function loadHistory(){let gen=++historyGen,target=sid;statusEl.textContent='Loading';try{let d=await api('/history?session='+target);if(gen!==historyGen||target!==sid)return;threadEl.innerHTML='';if(!d.messages.length){threadEl.appendChild(empty)}else d.messages.forEach(m=>bubble(m.role,m.text));lastMessageId=d.messages.reduce((max,m)=>Math.max(max,Number(m.id)||0),0)
  }catch(e){if(gen===historyGen&&target===sid){threadEl.innerHTML='';if((e.message||'').toLowerCase()==='no such conversation'){try{let created=await api('/session/new',{method:'POST'});sid=created.id;syncSession(sid);await loadSessions();await loadHistory();return}catch(e2){notice('Could not load this conversation: '+(e2.message||e.message),true)};return;}notice('Could not load this conversation: '+e.message,true)}}finally{if(gen===historyGen)statusEl.textContent=busy?'Working':'Ready'}}
 async function switchSession(id){
@@ -720,6 +722,7 @@ activeChatsBtn.onclick=()=>{archivedView=false;closeSessionMenu();renderSessionL
 sessionArchiveAction.onclick=()=>manageSession('archive');sessionDeleteAction.onclick=()=>manageSession('delete');
 sessionOpenAction.onclick=()=>{let target=sessionMenuTarget;closeSessionMenu();if(target)switchSession(target.id)};sessionRenameAction.onclick=renameSession;sessionCopyLinkAction.onclick=copySessionLink;
 document.querySelectorAll('.session-engine-action').forEach(b=>b.onclick=()=>setSessionEngine(b.dataset.engine));currentEngineBtn.onclick=()=>openSessionMenu(allSessions.find(s=>s.id===sid),currentEngineBtn);
+if(codexVisionAction)codexVisionAction.onclick=prepareCodexVision;
 chatsTab.onclick=()=>setSidebar('chats');companyTab.onclick=()=>setSidebar('company');document.getElementById('docClose').onclick=closeDocument;
 docModal.onclick=e=>{if(e.target===docModal)closeDocument()};renderDocuments();setSidebar('company');
 document.getElementById('creatorNewBtn').onclick=async()=>{attachments=[];input.value='';autosize();await newSession();creatorState=freshCreatorState();saveCreatorState();renderAttachments();renderCreator()};
