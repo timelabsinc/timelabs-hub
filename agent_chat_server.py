@@ -9709,15 +9709,25 @@ footer{{margin-top:34px;color:var(--muted);font-size:12.5px;
                                 ignore_rules=isolate_caller)
                         if content_channel:
                             flags = writing_quality.lint(reply, content_channel)
-                            if flags:
+                            level, why = writing_quality.cluster_verdict(flags)
+                            # A couple of isolated flags are not evidence of
+                            # anything: one em dash or one "in order to" turns up
+                            # in clean human copy. Rewriting on a single hit both
+                            # costs a call and flattens good drafts, so only a
+                            # real cluster or an outright defect earns the pass.
+                            if flags and level != "light":
                                 notes = "\n".join(
                                     f"- {flag['code']}: {flag['message']}"
                                     for flag in flags[:10])
                                 editor_prompt = (
-                                    prompt + "\n\nYour draft was:\n" + reply
+                                    writing_quality.humanizer_brief()
+                                    + "\n\n" + prompt + "\n\nYour draft was:\n" + reply
+                                    + f"\n\nEditorial read: {why}."
                                     + "\n\nRun one final editorial pass using these flags:\n"
                                     + notes
-                                    + "\nPreserve every supplied or verified fact exactly. "
+                                    + "\nA flag is a prompt to look, not proof of a defect. "
+                                      "Leave anything that is genuinely fine. "
+                                      "Preserve every supplied or verified fact exactly. "
                                       "Do not add claims, numbers or sources. Return the complete "
                                       "revised draft only.")
                                 if provider == CODEX_VISION_PROVIDER:

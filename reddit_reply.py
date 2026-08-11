@@ -160,8 +160,11 @@ def run(draft_id):
         "- anything condescending to someone who is clearly a beginner\n"
         "If it is fine, reply exactly: CLEAN")
 
+    # Pattern reference inlined on this pass only, see reddit_draft.py.
     set_stage(draft_id, "humanise")
     out["humanise"] = hermes(
+        writing_quality.humanizer_brief() + "\n\n" +
+        writing_quality.voice_instruction(writing_quality.voice_sample()) + "\n\n" +
         context + "\nDraft:\n" + out["answer"] + "\n\nAudit:\n" + out["audit"] +
         "\n\nRewrite it fixing every finding. Make it read like a reply typed "
         "on a phone by somebody who knows the answer and is not trying to "

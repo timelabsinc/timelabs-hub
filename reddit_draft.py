@@ -315,9 +315,13 @@ def run(post_id):
             context += f"\nThe owner was asked: {q}\nHe answered: {prior}\n"
             break
 
-    # 4 - humanise
+    # 4 - humanise. The pattern reference is inlined here and nowhere else in
+    # the pipeline: it is ~30KB, and this is the only pass whose job is the
+    # rewrite itself. Research, audit, geo and verify do not need it.
     set_stage(post_id, "humanise")
     out["humanise"] = hermes(
+        writing_quality.humanizer_brief() + "\n\n" +
+        writing_quality.voice_instruction(writing_quality.voice_sample()) + "\n\n" +
         context + "\nDraft:\n" + out["draft"] + "\n\nAudit findings:\n" + out["audit"] +
         "\n\nRewrite the post fixing every audit finding, and make it read like "
         "a person typed it on a phone. Remove: bulleted feature lists, the word "
