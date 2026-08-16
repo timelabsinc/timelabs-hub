@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rebuild the Orders + Customers sheet tabs from hermes.db.
+"""Rebuild the legacy mirror and the private Operations Master from hermes.db.
 
 The DB is the source of truth, so the mirror must be reproducible from it. Use
 this after backfilling columns, after deleting rows, or any time the sheet and
@@ -9,7 +9,8 @@ the database have drifted apart.
   python3 orders_resync.py --sheets     rewrite both tabs from the DB
   python3 orders_resync.py --all        both, in that order
 
-Only ever writes the sheet from the DB — never the other way round.
+Both workbooks only ever receive data from the DB.  Network 21's deliberately
+narrow partner round-trip lives in network21_sync.py, not here.
 """
 import json
 import sqlite3
@@ -156,12 +157,24 @@ def push_sheets():
             # no-ops plus current filter/freeze/number formatting.
             google_api.migrate_orders_tab(access)
             google_api.migrate_customers_tab(access)
+            # Keep finance/customer PII out of the older workbook, which has
+            # a historical non-admin collaborator. Operations Master is a
+            # separate app-created file shared only with the two Labs admins.
+            import network21_sheet
+            operations = network21_sheet.sync_operations_master(access, DB)
+            for tab, count in operations["tabs"].items():
+                print(f"Operations Master / {tab}: {count} row(s)")
             google_api.record_mirror_status(True)
         except Exception as exc:
             google_api.record_mirror_status(
                 False, str(exc), len(orders))
             raise
     print(google_api.sheet_url())
+    try:
+        import network21_sheet
+        print(network21_sheet.operations_url())
+    except Exception:
+        pass
     return True
 
 

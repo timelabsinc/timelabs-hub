@@ -14,6 +14,8 @@ worse than none: it's the appearance of cover without the cover.
 Stdlib only; runs on system python from a systemd timer.
 """
 import json
+import calendar
+import hashlib
 import os
 import re
 import shutil
@@ -25,6 +27,7 @@ import time
 import urllib.error
 import urllib.request
 from shopify_scopes import REQUESTED_SCOPES, normalized_scopes
+import outbound_fulfillment
 
 BASE = "/root/ops-dashboard"
 STATE = os.path.join(BASE, "data", ".health-state.json")
@@ -32,7 +35,8 @@ STATE = os.path.join(BASE, "data", ".health-state.json")
 SERVICES = ["nginx", "oauth2-proxy", "ops-agent-chat", "drop", "ops-auth",
             "ops-dashboard-refresh", "fail2ban"]
 TIMERS = ["ops-dashboard.timer", "ops-order-sync.timer", "labs-backup.timer",
-          "labs-health.timer", "labs-reddit-scan.timer"]
+          "labs-health.timer", "labs-reddit-scan.timer",
+          "ops-network21-sheet-sync.timer"]
 PROBES = [
     ("agent API", "http://127.0.0.1:8901/supplier/arrears",
      {"X-User-Email": "timelabs.inc@gmail.com"}, 200),
@@ -46,6 +50,9 @@ DISK_MIN_PCT_FREE = 10
 DISK_MIN_FREE_GB = 22
 BACKUP_MAX_AGE_H = 30      # nightly at 03:40, so 30h means one was missed
 SHEET_MIRROR_STATE = os.path.join(BASE, "data", ".sheet-mirror-state.json")
+NETWORK21_SHEET_HEALTH = os.path.join(
+    BASE, "data", ".network21-sheet-health.json")
+NETWORK21_MAX_AGE_MIN = 20
 
 
 def check_services():
@@ -110,6 +117,22 @@ def check_databases():
                         "shopify_contact_override",
                         "shopify_build_override",
                         "shopify_conflict_fingerprint",
+                        "shopify_collected_paise",
+                        "shopify_cancelled_at",
+                        "outbound_tracking_started_at",
+                        "outbound_costs_finalized_at",
+                    },
+                    "outbound_parcels": {
+                        "parcel_code", "status", "route", "label_local_path",
+                        "label_sha256", "label_drive_id", "label_drive_url",
+                        "partner_cost_paise", "partner_cost_paid_paise",
+                        "carrier_cost_paise", "carrier_cost_paid_paise",
+                        "sheet_synced_at", "ready_at", "revision",
+                    },
+                    "outbound_parcel_orders": {"parcel_id", "order_id"},
+                    "order_direct_costs": {
+                        "order_id", "cost_type", "incurred_paise", "paid_paise",
+                        "revision",
                     },
                     "order_number_seq": {"id", "last_value"},
                     "reddit_posts": {"status", "started_at", "queued_at"},
@@ -128,6 +151,42 @@ def check_databases():
                     row[1] for row in con.execute("PRAGMA index_list(orders)")}
                 if not photo_error and "idx_orders_order_no" not in indexes:
                     photo_error = "orders is missing its unique order-number index"
+                if not photo_error:
+                    invalid_money = con.execute(
+                        "SELECT COUNT(*) FROM outbound_parcels WHERE "
+                        "partner_cost_paid_paise > partner_cost_paise OR "
+                        "carrier_cost_paid_paise > carrier_cost_paise").fetchone()[0]
+                    if invalid_money:
+                        photo_error = (
+                            f"{invalid_money} outbound parcel(s) have paid cost "
+                            "above incurred cost")
+                if not photo_error:
+                    invalid_direct = con.execute(
+                        "SELECT COUNT(*) FROM order_direct_costs "
+                        "WHERE paid_paise > incurred_paise").fetchone()[0]
+                    if invalid_direct:
+                        photo_error = (
+                            f"{invalid_direct} direct cost row(s) have paid cost "
+                            "above incurred cost")
+                if not photo_error:
+                    invalid_tag = con.execute(
+                        "SELECT COUNT(*) FROM outbound_parcels WHERE "
+                        "ready_at IS NOT NULL AND status!='cancelled' AND "
+                        "(name_tag IS NULL OR TRIM(name_tag)='')").fetchone()[0]
+                    if invalid_tag:
+                        photo_error = (
+                            f"{invalid_tag} active outbound parcel(s) lack a "
+                            "physical name tag")
+                if not photo_error:
+                    invalid_ready = con.execute(
+                        "SELECT COUNT(*) FROM outbound_parcels WHERE "
+                        "ready_at IS NOT NULL AND route='external_pickup' AND "
+                        "(label_local_path IS NULL OR TRIM(label_local_path)='' OR "
+                        " carrier IS NULL OR TRIM(carrier)='')").fetchone()[0]
+                    if invalid_ready:
+                        photo_error = (
+                            f"{invalid_ready} ready external-pickup parcel(s) "
+                            "lack a label or carrier")
                 if not photo_error:
                     stale_jobs = con.execute(
                         "SELECT "
@@ -173,6 +232,44 @@ def check_databases():
                                 f"{os.path.basename(str(photo))}")
                             break
                     if photo_error:
+                        break
+            if name == "hermes.db" and ok and not photo_error:
+                label_root = os.path.join(BASE, "data", "order-photos")
+                for parcel_id, relative, expected_size, expected_hash in con.execute(
+                        "SELECT id,label_local_path,label_size_bytes,label_sha256 "
+                        "FROM outbound_parcels "
+                        "WHERE label_local_path IS NOT NULL "
+                        "AND TRIM(label_local_path) != ''"):
+                    try:
+                        label_path = outbound_fulfillment.safe_label_path(
+                            label_root, relative)
+                        if os.path.islink(label_path) or not os.path.isfile(label_path):
+                            raise OSError("not a regular file")
+                        digest = hashlib.sha256()
+                        actual_size = 0
+                        with open(label_path, "rb") as source:
+                            prefix = source.read(5)
+                            digest.update(prefix)
+                            actual_size += len(prefix)
+                            while True:
+                                chunk = source.read(1024 * 1024)
+                                if not chunk:
+                                    break
+                                digest.update(chunk)
+                                actual_size += len(chunk)
+                        if prefix != b"%PDF-":
+                            raise OSError("bad PDF signature")
+                        if actual_size != int(expected_size or 0):
+                            raise OSError("file size does not match database")
+                        if (not re.fullmatch(
+                                r"[0-9a-fA-F]{64}", str(expected_hash or ""))
+                                or digest.hexdigest().lower()
+                                != str(expected_hash).lower()):
+                            raise OSError("file checksum does not match database")
+                    except Exception as exc:
+                        photo_error = (
+                            f"outbound parcel {parcel_id} references an invalid "
+                            f"shipping label: {exc}")
                         break
             if photo_error:
                 ok = False
@@ -243,6 +340,33 @@ def check_sheet_mirror():
         False, f"Google Sheets mirror is behind ({pending} row(s)): {detail}")}
 
 
+def check_network21_sheet():
+    """The partner's only operating surface must not fail silently."""
+    try:
+        with open(NETWORK21_SHEET_HEALTH) as source:
+            state = json.load(source)
+    except FileNotFoundError:
+        return {"orders:network21-sheet": (
+            False, "Network 21 Sheet sync has not completed yet")}
+    except Exception as exc:
+        return {"orders:network21-sheet": (
+            False, f"Network 21 Sheet health is unreadable: {exc}")}
+    try:
+        updated = calendar.timegm(time.strptime(
+            str(state.get("updated_at") or ""), "%Y-%m-%d %H:%M:%S"))
+        age_min = max(0.0, (time.time() - updated) / 60.0)
+    except (TypeError, ValueError, OverflowError):
+        age_min = float("inf")
+    ok = state.get("ok") is True and age_min <= NETWORK21_MAX_AGE_MIN
+    if state.get("ok") is not True:
+        detail = str(state.get("detail") or "sync reported a failure")
+    elif age_min > NETWORK21_MAX_AGE_MIN:
+        detail = f"Network 21 Sheet has not synced for {age_min:.0f} minutes"
+    else:
+        detail = f"Network 21 Sheet synced {age_min:.0f} minutes ago"
+    return {"orders:network21-sheet": (ok, detail)}
+
+
 def check_shopify_scopes():
     """Alert when the live token exceeds the code's reviewed scope contract."""
     values = {}
@@ -298,7 +422,8 @@ def collect_results():
     """
     results = {}
     for fn in (check_services, check_timers, check_probes, check_databases, check_disk,
-               check_backup, check_sheet_mirror, check_shopify_scopes):
+               check_backup, check_sheet_mirror, check_network21_sheet,
+               check_shopify_scopes):
         try:
             results.update(fn())
         except Exception as e:

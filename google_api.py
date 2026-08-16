@@ -254,6 +254,261 @@ def _mkfolder(access, name):
     return out.get("id")
 
 
+def drive_file(access, file_id, fields="id,name,parents,webViewLink"):
+    """Return metadata for one app-created Drive file."""
+    wanted = urllib.parse.quote(fields, safe=",")
+    return _call(
+        "https://www.googleapis.com/drive/v3/files/"
+        + urllib.parse.quote(str(file_id), safe="")
+        + f"?fields={wanted}", access)
+
+
+def move_drive_file(access, file_id, folder_id):
+    """Move an app-created file into ``folder_id`` without guessing parents."""
+    current = drive_file(access, file_id, "id,parents")
+    parents = [str(p) for p in current.get("parents") or []]
+    if str(folder_id) in parents and len(parents) == 1:
+        return current
+    query = {"addParents": str(folder_id), "fields": "id,parents"}
+    remove = ",".join(p for p in parents if p != str(folder_id))
+    if remove:
+        query["removeParents"] = remove
+    url = ("https://www.googleapis.com/drive/v3/files/"
+           + urllib.parse.quote(str(file_id), safe="") + "?"
+           + urllib.parse.urlencode(query))
+    return _call(url, access, "PATCH", {})
+
+
+def _permissions(access, file_id):
+    url = ("https://www.googleapis.com/drive/v3/files/"
+           + urllib.parse.quote(str(file_id), safe="")
+           + "/permissions?fields=permissions(id,type,role,emailAddress,"
+             "permissionDetails(inherited))")
+    return _call(url, access).get("permissions") or []
+
+
+def ensure_user_permission(access, file_id, email, role):
+    """Idempotently give one named Google user an exact non-owner role.
+
+    This never creates an anyone/domain permission. Existing unrelated users
+    are deliberately untouched.
+    """
+    email = str(email or "").strip().lower()
+    if not email or role not in ("reader", "commenter", "writer"):
+        raise GoogleError("A named user and a safe Drive role are required")
+    matching = [
+        permission for permission in _permissions(access, file_id)
+        if (permission.get("type") == "user"
+            and str(permission.get("emailAddress") or "").lower() == email)
+    ]
+    if any(permission.get("role") == "owner" for permission in matching):
+        return {"unchanged": True, "owner": True}
+
+    def inherited(permission):
+        return any(
+            detail.get("inherited")
+            for detail in permission.get("permissionDetails") or [])
+
+    # Only a direct permission satisfies this request. In particular, an old
+    # folder-inherited writer on the Dispatch Sheet must not be treated as the
+    # required direct writer: share_network_resources intentionally downgrades
+    # the folder to reader after establishing the child-file grant.
+    direct = next((permission for permission in matching
+                   if not inherited(permission)), None)
+    if direct and direct.get("role") == role:
+        existing = direct
+        return {"unchanged": True, "id": existing.get("id")}
+    existing = direct
+    body = {"role": role, "type": "user", "emailAddress": email}
+    if existing and existing.get("id"):
+        url = ("https://www.googleapis.com/drive/v3/files/"
+               + urllib.parse.quote(str(file_id), safe="") + "/permissions/"
+               + urllib.parse.quote(str(existing["id"]), safe=""))
+        return _call(url, access, "PATCH", {"role": role})
+    url = ("https://www.googleapis.com/drive/v3/files/"
+           + urllib.parse.quote(str(file_id), safe="")
+           + "/permissions?sendNotificationEmail=true&fields=id,role,emailAddress")
+    return _call(url, access, "POST", body)
+
+
+def require_direct_user_role(access, file_id, email, role):
+    """Verify one named user has exactly the expected direct non-owner role.
+
+    A folder-inherited permission on a child Sheet does not satisfy this check,
+    and an owner permission is never accepted as a substitute.  Callers use
+    this after ``ensure_user_permission`` so manually removed or drifted partner
+    ACLs cannot leave sync health green while the queue is unusable or unsafe.
+    """
+    email = str(email or "").strip().lower()
+    if not email or role not in ("reader", "commenter", "writer"):
+        raise GoogleError("A named user and an exact Drive role are required")
+
+    def inherited(permission):
+        return any(
+            detail.get("inherited")
+            for detail in permission.get("permissionDetails") or [])
+
+    direct = [
+        permission for permission in _permissions(access, file_id)
+        if (permission.get("type") == "user"
+            and str(permission.get("emailAddress") or "").strip().lower() == email
+            and not inherited(permission))
+    ]
+    if (len(direct) != 1 or direct[0].get("role") != role
+            or direct[0].get("role") == "owner"):
+        raise GoogleError(
+            f"Named collaborator does not have the required direct {role} role")
+    return True
+
+
+def reject_broad_permissions(access, file_id):
+    """Fail closed if an app-managed file/folder gained public/domain access."""
+    broad = [permission for permission in _permissions(access, file_id)
+             if permission.get("type") in ("anyone", "domain")]
+    if broad:
+        raise GoogleError(
+            "App-managed Drive item has a broad sharing permission; remove it "
+            "before syncing customer data")
+    return True
+
+
+def reject_unapproved_permissions(access, file_id, allowed_emails,
+                                  owner_emails=None):
+    """Fail closed on any non-owner collaborator outside a named allowlist."""
+    allowed = {str(email or "").strip().lower()
+               for email in allowed_emails or () if str(email or "").strip()}
+    allowed_owners = {str(email or "").strip().lower()
+                      for email in (owner_emails if owner_emails is not None
+                                    else allowed_emails or ())
+                      if str(email or "").strip()}
+    unexpected = []
+    for permission in _permissions(access, file_id):
+        email = str(permission.get("emailAddress") or "").strip().lower()
+        if permission.get("role") == "owner" and email in allowed_owners:
+            continue
+        if permission.get("type") == "user" and email in allowed:
+            continue
+        unexpected.append(permission)
+    if unexpected:
+        raise GoogleError(
+            "App-managed Drive item has an unapproved collaborator; review and "
+            "remove that permission before syncing customer data")
+    return True
+
+
+def prevent_writer_resharing(access, file_id):
+    """Keep a named Sheet writer from granting access to additional people."""
+    url = ("https://www.googleapis.com/drive/v3/files/"
+           + urllib.parse.quote(str(file_id), safe="")
+           + "?fields=id,writersCanShare")
+    return _call(url, access, "PATCH", {"writersCanShare": False})
+
+
+def find_drive_file(access, folder_id, app_property_key, app_property_value):
+    """Find one non-trashed app-created file by a private app property."""
+    def qpart(value):
+        return str(value).replace("\\", "\\\\").replace("'", "\\'")
+    query = (f"'{qpart(folder_id)}' in parents and trashed=false and "
+             f"appProperties has {{ key='{qpart(app_property_key)}' and "
+             f"value='{qpart(app_property_value)}' }}")
+    params = urllib.parse.urlencode({
+        "q": query,
+        "fields": "files(id,name,webViewLink,appProperties)",
+        "pageSize": 10,
+    })
+    out = _call("https://www.googleapis.com/drive/v3/files?" + params, access)
+    files = out.get("files") or []
+    return files[0] if files else None
+
+
+def upload_drive_file(access, name, local_path, parent_id, app_properties=None):
+    """Multipart upload into a specific private folder and return metadata."""
+    mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+    try:
+        with open(local_path, "rb") as source:
+            data = source.read()
+    except OSError as exc:
+        raise GoogleError(str(exc))
+    meta = {"name": str(name), "parents": [str(parent_id)]}
+    if app_properties:
+        meta["appProperties"] = {
+            str(k): str(v) for k, v in app_properties.items()
+        }
+    boundary = "labs" + secrets.token_hex(12)
+    body = (
+        f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".encode()
+        + json.dumps(meta).encode()
+        + f"\r\n--{boundary}\r\nContent-Type: {mime}\r\n\r\n".encode()
+        + data + f"\r\n--{boundary}--\r\n".encode()
+    )
+    req = urllib.request.Request(
+        "https://www.googleapis.com/upload/drive/v3/files"
+        "?uploadType=multipart&fields=id,name,webViewLink",
+        data=body, method="POST",
+        headers={"Authorization": f"Bearer {access}",
+                 "Content-Type": f"multipart/related; boundary={boundary}"})
+    try:
+        with urllib.request.urlopen(req, timeout=180) as response:
+            return json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        try:
+            msg = json.loads(exc.read()).get("error", {}).get("message", "")
+        except Exception:
+            msg = ""
+        low = msg.lower()
+        if exc.code in (401, 403) and (
+                "insufficient" in low or "scope" in low or "permission" in low):
+            raise GoogleError(RECONNECT_HINT)
+        raise GoogleError(msg[:180] or f"Drive upload error {exc.code}")
+    except Exception as exc:
+        raise GoogleError(str(exc))
+
+
+def update_drive_file_content(access, file_id, name, local_path,
+                              app_properties=None):
+    """Replace an app-created Drive file in place, preserving its stable URL."""
+    mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+    try:
+        with open(local_path, "rb") as source:
+            data = source.read()
+    except OSError as exc:
+        raise GoogleError(str(exc))
+    meta = {"name": str(name)}
+    if app_properties:
+        meta["appProperties"] = {
+            str(k): str(v) for k, v in app_properties.items()
+        }
+    boundary = "labs" + secrets.token_hex(12)
+    body = (
+        f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".encode()
+        + json.dumps(meta).encode()
+        + f"\r\n--{boundary}\r\nContent-Type: {mime}\r\n\r\n".encode()
+        + data + f"\r\n--{boundary}--\r\n".encode()
+    )
+    req = urllib.request.Request(
+        "https://www.googleapis.com/upload/drive/v3/files/"
+        + urllib.parse.quote(str(file_id), safe="")
+        + "?uploadType=multipart&fields=id,name,webViewLink,appProperties",
+        data=body, method="PATCH",
+        headers={"Authorization": f"Bearer {access}",
+                 "Content-Type": f"multipart/related; boundary={boundary}"})
+    try:
+        with urllib.request.urlopen(req, timeout=180) as response:
+            return json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        try:
+            msg = json.loads(exc.read()).get("error", {}).get("message", "")
+        except Exception:
+            msg = ""
+        low = msg.lower()
+        if exc.code in (401, 403) and (
+                "insufficient" in low or "scope" in low or "permission" in low):
+            raise GoogleError(RECONNECT_HINT)
+        raise GoogleError(msg[:180] or f"Drive update error {exc.code}")
+    except Exception as exc:
+        raise GoogleError(str(exc))
+
+
 @_sheet_locked
 def ensure_photo_folder(access):
     """Drive folder for order photos, created once and remembered."""
@@ -319,7 +574,27 @@ def _values(access, sid, rng):
 
 
 def _clean(row):
-    return [("" if c is None else str(c)) for c in row]
+    # Keep money/counts numeric so Sheets can sort, sum and format them. RAW
+    # input mode still guarantees a customer string such as "=IMPORTXML(...)"
+    # remains literal text rather than becoming a formula.
+    return [("" if c is None else c) if isinstance(c, (int, float, bool))
+            else ("" if c is None else str(c)) for c in row]
+
+
+def a1_column(zero_based_index):
+    """Convert a zero-based column index to A1 letters (A..Z, AA..)."""
+    try:
+        n = int(zero_based_index)
+    except (TypeError, ValueError):
+        raise ValueError("column index must be an integer")
+    if n < 0:
+        raise ValueError("column index must be non-negative")
+    out = ""
+    n += 1
+    while n:
+        n, rem = divmod(n - 1, 26)
+        out = chr(ord("A") + rem) + out
+    return out
 
 
 @_sheet_locked
@@ -548,7 +823,7 @@ def update_order_field(access, order_no, header, value):
             break
     if not at:
         return False
-    a1col = chr(ord("A") + SHEET_HEADERS.index(header))   # <=26 cols, fine
+    a1col = a1_column(SHEET_HEADERS.index(header))
     _call(f"https://sheets.googleapis.com/v4/spreadsheets/{sid}/values/"
           + urllib.parse.quote(f"{ORDERS_TAB}!{a1col}{at}")
           + "?valueInputOption=RAW",

@@ -19,6 +19,8 @@ __pycache__/
 .shopify-oauth.json
 .gdrive-token.json
 .orders-sheet.json
+.operations-master-sheet.json
+.network21-sheet.json
 .taxonomy-cache.json
 .shopify-order-sync.json
 .sheet-backups/

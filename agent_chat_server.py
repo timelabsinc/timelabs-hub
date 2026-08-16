@@ -44,6 +44,7 @@ from shopify_oauth import canonical_hmac_message
 from shopify_scopes import REQUESTED_SCOPE_STRING, normalized_scopes
 import creator_interview
 import writing_quality
+import outbound_fulfillment
 
 HOST, PORT = "127.0.0.1", 8901
 DB = "/root/ops-dashboard/data/hermes.db"
@@ -838,6 +839,15 @@ def _ensure_orders_schema():
             # set, Shopify sync can refresh its own financials without erasing
             # the amount staff explicitly agreed with the customer.
             "sale_total_paise": "INTEGER",
+            # Exact net cash captured by Shopify (including partially-paid
+            # orders). NULL means the row predates this sync field; it must
+            # never be guessed from the financial-status label.
+            "shopify_collected_paise": "INTEGER",
+            # Keep Shopify cancellation separate from the internal build
+            # stage. A supplier-committed build deliberately stays in its
+            # operational stage for follow-up, but is no longer a sale.
+            # NULL on historical rows is intentionally not backfilled.
+            "shopify_cancelled_at": "TEXT",
             # The number a person sees — "#61". Kept apart from the DB id
             # (which photos, the sheet join and Shopify links all key off, so
             # it can't be renumbered) precisely so the visible number CAN be a
@@ -1331,6 +1341,21 @@ def _ensure_billing_schema():
     except Exception:
         conn.rollback()
         raise
+    finally:
+        conn.close()
+
+
+def _ensure_outbound_fulfillment_schema():
+    """Install outbound tables after the canonical order/billing columns.
+
+    ``ensure_schema`` intentionally leaves every pre-migration order
+    untracked, then installs an AFTER INSERT trigger for orders created from
+    this point onward.
+    """
+    conn = sqlite3.connect(DB, timeout=10)
+    conn.row_factory = sqlite3.Row
+    try:
+        outbound_fulfillment.ensure_schema(conn)
     finally:
         conn.close()
 
@@ -2133,6 +2158,7 @@ _ensure_shipments_schema()
 _ensure_reddit_schema()
 _ensure_billing_schema()
 _ensure_stock_schema()
+_ensure_outbound_fulfillment_schema()
 _ensure_webchat_ownership()
 _ensure_references_schema()
 
@@ -3002,6 +3028,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if path == "/orders/products":
             self._handle_orders_products()
+            return
+        if path == "/outbound/parcels":
+            self._handle_outbound_parcels(query)
+            return
+        if re.fullmatch(r"/outbound/label/[1-9]\d*", path):
+            self._handle_outbound_label_download(path)
             return
         if path == "/supplier/orders":
             self._handle_supplier_orders()
@@ -4778,6 +4810,385 @@ footer{{margin-top:34px;color:var(--muted);font-size:12.5px;
         self.end_headers()
         self.wfile.write(data)
 
+    # ---------------------------------------------------- outbound fulfilment
+    def _outbound_json(self, limit=65536):
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+        except (TypeError, ValueError):
+            raise outbound_fulfillment.ValidationError("bad request size")
+        if length <= 0 or length > limit:
+            raise outbound_fulfillment.ValidationError("bad request size")
+        try:
+            value = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise outbound_fulfillment.ValidationError("bad request")
+        if not isinstance(value, dict):
+            raise outbound_fulfillment.ValidationError("request must be an object")
+        return value
+
+    def _outbound_error(self, error):
+        if isinstance(error, outbound_fulfillment.OutboundError):
+            self._json(error.status, {"error": str(error)})
+            return
+        print(f"[outbound] {type(error).__name__}: {error}", flush=True)
+        self._json(500, {"error": "Outbound fulfilment was not changed. Try again."})
+
+    def _outbound_fx_rates(self):
+        # The same reviewed, bank-cost-inclusive rate used by supplier bills
+        # and Ledger. Unknown currencies remain incomplete in the profit view.
+        return {"USD": Decimal(str(self._USD_INR))}
+
+    def _outbound_response(self, conn, order_id=None):
+        can_manage_costs = bool(self._admin_email())
+        payload = outbound_fulfillment.state(
+            conn, order_id, include_financial=can_manage_costs,
+            fx_rates=self._outbound_fx_rates())
+        payload.update({
+            "statuses": list(outbound_fulfillment.STATUSES),
+            "status_transitions": {
+                status: outbound_fulfillment.allowed_transitions(
+                    status, "network21_surface")
+                for status in outbound_fulfillment.STATUSES
+            },
+            "routes": list(outbound_fulfillment.ROUTES),
+            "cost_types": list(outbound_fulfillment.COST_TYPES),
+            "can_manage_outbound": True,
+            "can_manage_costs": can_manage_costs,
+            "fx_basis": {
+                "USD_INR": self._USD_INR,
+                "source": "labs_os_reviewed_bank_cost_rate",
+            } if can_manage_costs else None,
+        })
+        try:
+            import network21_sheet
+            sync = network21_sheet.sync_status()
+            if not can_manage_costs:
+                sync.pop("operations_master_url", None)
+            payload["network21_sync"] = sync
+        except Exception as error:
+            print(f"[outbound] Sheet health unavailable: {error}", flush=True)
+            payload["network21_sync"] = {
+                "configured": False,
+                "partner_configured": False,
+                "ok": False,
+                "detail": "Sheet sync health is unavailable.",
+            }
+        return payload
+
+    def _outbound_parcel_response(self, conn, parcel_id):
+        link = conn.execute(
+            "SELECT order_id FROM outbound_parcel_orders WHERE parcel_id=? "
+            "ORDER BY order_id LIMIT 1", (int(parcel_id),)).fetchone()
+        if not link:
+            raise outbound_fulfillment.NotFoundError("parcel has no linked order")
+        response = self._outbound_response(conn, int(link["order_id"]))
+        return next(
+            parcel for parcel in response["parcels"]
+            if parcel["id"] == int(parcel_id))
+
+    def _handle_outbound_parcels(self, query):
+        if not self._has_tool("orders"):
+            self._json(403, {"error": "not available for this account"})
+            return
+        params = urllib.parse.parse_qs(query, keep_blank_values=True)
+        order_id = None
+        if "order_id" in params:
+            try:
+                order_id = int(params["order_id"][0])
+            except (TypeError, ValueError):
+                self._json(400, {"error": "invalid order id"})
+                return
+        conn = db()
+        try:
+            self._json(200, self._outbound_response(conn, order_id))
+        except Exception as error:
+            self._outbound_error(error)
+        finally:
+            conn.close()
+
+    def _handle_outbound_parcel_create(self):
+        if not self._has_tool("orders"):
+            self._json(403, {"error": "not available for this account"})
+            return
+        actor = self._order_user()
+        conn = db()
+        try:
+            payload = self._outbound_json()
+            parcel_id = outbound_fulfillment.create_parcel(
+                conn,
+                order_ids=payload.get("order_ids"),
+                route=payload.get("route"),
+                actor=actor,
+                name_tag=payload.get("name_tag"),
+                status=payload.get("status", "draft"),
+                carrier=payload.get("carrier"),
+                tracking_id=payload.get("tracking_id"),
+                partner_note=payload.get("partner_note"),
+            )
+            parcel = self._outbound_parcel_response(conn, parcel_id)
+            self._json(200, {"ok": True, "parcel": parcel,
+                             "can_manage_outbound": True,
+                             "can_manage_costs": bool(self._admin_email())})
+        except Exception as error:
+            self._outbound_error(error)
+        finally:
+            conn.close()
+
+    def _handle_outbound_parcel_update(self):
+        if not self._has_tool("orders"):
+            self._json(403, {"error": "not available for this account"})
+            return
+        actor = self._order_user()
+        conn = db()
+        try:
+            payload = self._outbound_json()
+            parcel_id = payload.pop("id", None)
+            expected_updated_at = payload.pop("expected_updated_at", None)
+            expected_revision = payload.pop("expected_revision", None)
+            cost_fields = {
+                "partner_cost_paise", "partner_cost_paid_paise",
+                "carrier_cost_paise", "carrier_cost_paid_paise",
+            }
+            can_manage_costs = bool(self._admin_email())
+            if set(payload) & cost_fields and not can_manage_costs:
+                self._json(403, {"error": "admin access is required for parcel costs"})
+                return
+            outbound_fulfillment.update_parcel(
+                conn, parcel_id, payload, actor,
+                expected_updated_at=expected_updated_at,
+                expected_revision=expected_revision,
+                allow_financial=can_manage_costs)
+            parcel_id = int(parcel_id)
+            parcel = self._outbound_parcel_response(conn, parcel_id)
+            self._json(200, {"ok": True, "parcel": parcel,
+                             "can_manage_outbound": True,
+                             "can_manage_costs": can_manage_costs})
+        except Exception as error:
+            self._outbound_error(error)
+        finally:
+            conn.close()
+
+    def _handle_outbound_direct_cost(self):
+        actor = self._admin_email()
+        if not actor:
+            self._json(403, {"error": "admin access is required"})
+            return
+        conn = db()
+        try:
+            payload = self._outbound_json()
+            order_id = payload.get("order_id")
+            cost_id = outbound_fulfillment.upsert_direct_cost(
+                conn,
+                order_id=order_id,
+                cost_id=payload.get("id"),
+                cost_type=payload.get("cost_type"),
+                description=payload.get("description"),
+                incurred_paise=payload.get("incurred_paise"),
+                paid_paise=payload.get("paid_paise"),
+                expected_updated_at=payload.get("expected_updated_at"),
+                expected_revision=payload.get("expected_revision"),
+                actor=actor,
+            )
+            state = outbound_fulfillment.state(
+                conn, int(order_id), include_financial=True,
+                fx_rates=self._outbound_fx_rates())
+            self._json(200, {
+                "ok": True,
+                "direct_cost": outbound_fulfillment.direct_cost(conn, cost_id),
+                "order_summary": state["order_summaries"][0],
+                "can_manage_costs": True,
+            })
+        except Exception as error:
+            self._outbound_error(error)
+        finally:
+            conn.close()
+
+    def _handle_outbound_costs_finalize(self):
+        actor = self._admin_email()
+        if not actor:
+            self._json(403, {"error": "admin access is required"})
+            return
+        conn = db()
+        try:
+            payload = self._outbound_json()
+            order_id = payload.get("order_id")
+            outbound_fulfillment.finalize_costs(
+                conn, order_id, payload.get("finalized"), actor,
+                fx_rates=self._outbound_fx_rates())
+            state = outbound_fulfillment.state(
+                conn, int(order_id), include_financial=True,
+                fx_rates=self._outbound_fx_rates())
+            self._json(200, {"ok": True,
+                             "order_summary": state["order_summaries"][0],
+                             "can_manage_costs": True})
+        except Exception as error:
+            self._outbound_error(error)
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _multipart_value(part):
+        headers, separator, data = part.partition(b"\r\n\r\n")
+        if not separator:
+            return headers, b""
+        # Remove only the framing CRLF. rstrip() can corrupt a valid PDF.
+        if data.endswith(b"\r\n"):
+            data = data[:-2]
+        return headers, data
+
+    def _handle_outbound_label_upload(self):
+        if not self._has_tool("orders"):
+            self._json(403, {"error": "not available for this account"})
+            return
+        content_type = self.headers.get("Content-Type", "")
+        boundary_match = re.search(r'boundary="?([^";]+)"?', content_type)
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+        except (TypeError, ValueError):
+            length = 0
+        if ("multipart/form-data" not in content_type or not boundary_match
+                or len(boundary_match.group(1)) > 200 or length <= 0
+                or length > outbound_fulfillment.MAX_LABEL_BYTES + 1024 * 1024):
+            self._json(400, {"error": "expected one PDF shipping label under 12 MB"})
+            return
+        boundary = ("--" + boundary_match.group(1)).encode("utf-8", "strict")
+        parcel_id, pdf_data, original_name = None, None, "shipping-label.pdf"
+        for part in self.rfile.read(length).split(boundary):
+            if b"Content-Disposition" not in part:
+                continue
+            headers, value = self._multipart_value(part)
+            name_match = re.search(rb'name="([^\"]+)"', headers)
+            name = name_match.group(1).decode("ascii", "ignore") if name_match else ""
+            if name == "parcel_id":
+                try:
+                    parcel_id = int(value.decode("ascii").strip())
+                except (UnicodeDecodeError, ValueError):
+                    parcel_id = None
+            elif name == "label":
+                pdf_data = value
+                filename_match = re.search(rb'filename="([^\"]*)"', headers)
+                if filename_match:
+                    original_name = filename_match.group(1).decode(
+                        "utf-8", "replace")
+        if (not parcel_id or pdf_data is None or len(pdf_data) <= 5
+                or len(pdf_data) > outbound_fulfillment.MAX_LABEL_BYTES):
+            self._json(400, {"error": "expected one PDF shipping label under 12 MB"})
+            return
+        if not pdf_data.startswith(b"%PDF-"):
+            self._json(400, {"error": "the shipping label does not look like a PDF"})
+            return
+        original_name = os.path.basename(original_name).replace("\r", "").replace("\n", "")
+        if not original_name.lower().endswith(".pdf"):
+            original_name = "shipping-label.pdf"
+        actor = self._order_user()
+        conn = db()
+        final_path = temp_path = relative = None
+        try:
+            row = conn.execute(
+                "SELECT parcel_code FROM outbound_parcels WHERE id=?", (parcel_id,)
+            ).fetchone()
+            if not row:
+                raise outbound_fulfillment.NotFoundError("no such parcel")
+            linked = [int(link[0]) for link in conn.execute(
+                "SELECT order_id FROM outbound_parcel_orders WHERE parcel_id=? "
+                "ORDER BY order_id", (parcel_id,))]
+            if not linked:
+                raise outbound_fulfillment.ConflictError("parcel has no linked order")
+            relative = outbound_fulfillment.make_label_relative_path(
+                linked[0], row["parcel_code"], secrets.token_hex(8))
+            final_path = outbound_fulfillment.safe_label_path(ORDER_PHOTOS, relative)
+            directory = os.path.dirname(final_path)
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+            temp_path = final_path + f".{os.getpid()}-{threading.get_ident()}.tmp"
+            with open(temp_path, "xb") as output:
+                output.write(pdf_data)
+                output.flush()
+                os.fsync(output.fileno())
+            os.chmod(temp_path, 0o600)
+            os.replace(temp_path, final_path)
+            temp_path = None
+            _fsync_directory(directory)
+            old_relative = outbound_fulfillment.record_label(
+                conn, parcel_id=parcel_id, relative_path=relative,
+                filename=original_name, size_bytes=len(pdf_data),
+                sha256=outbound_fulfillment.label_sha256(pdf_data), actor=actor)
+            if old_relative and old_relative != relative:
+                try:
+                    old_path = outbound_fulfillment.safe_label_path(
+                        ORDER_PHOTOS, old_relative)
+                    os.remove(old_path)
+                    _fsync_directory(os.path.dirname(old_path))
+                except (OSError, outbound_fulfillment.OutboundError):
+                    # The DB points only at the new version; stale private data
+                    # is harmless and remains inside the backed-up order tree.
+                    pass
+            parcel = self._outbound_parcel_response(conn, parcel_id)
+            self._json(200, {"ok": True, "parcel": parcel})
+        except Exception as error:
+            if final_path and relative:
+                try:
+                    # record_label commits only on success; if it failed, the
+                    # unique new object is not referenced and can be removed.
+                    current = conn.execute(
+                        "SELECT label_local_path FROM outbound_parcels WHERE id=?",
+                        (parcel_id,)).fetchone()
+                    if not current or current["label_local_path"] != relative:
+                        os.remove(final_path)
+                except Exception:
+                    pass
+            self._outbound_error(error)
+        finally:
+            if temp_path:
+                try:
+                    os.remove(temp_path)
+                except OSError:
+                    pass
+            conn.close()
+
+    def _handle_outbound_label_download(self, path):
+        if not self._has_tool("orders"):
+            self._json(403, {"error": "not available for this account"})
+            return
+        parcel_id = int(path.rsplit("/", 1)[1])
+        conn = db()
+        try:
+            record = outbound_fulfillment.label_record(conn, parcel_id)
+            label_path = outbound_fulfillment.safe_label_path(
+                ORDER_PHOTOS, record["label_local_path"])
+            if os.path.islink(label_path) or not os.path.isfile(label_path):
+                raise outbound_fulfillment.NotFoundError("shipping label is missing")
+            with open(label_path, "rb") as source:
+                data = source.read(outbound_fulfillment.MAX_LABEL_BYTES + 1)
+            if (len(data) > outbound_fulfillment.MAX_LABEL_BYTES
+                    or not data.startswith(b"%PDF-")):
+                raise outbound_fulfillment.NotFoundError("shipping label is unreadable")
+        except Exception as error:
+            conn.close()
+            self._outbound_error(error)
+            return
+        conn.close()
+        filename = os.path.basename(record.get("label_filename") or "shipping-label.pdf")
+        filename = re.sub(r"[^A-Za-z0-9._ -]", "_", filename)[:120]
+        if not filename.lower().endswith(".pdf"):
+            filename += ".pdf"
+        etag = '"outbound-label-' + str(record.get("label_sha256") or "") + '"'
+        if self.headers.get("If-None-Match") == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "private, no-cache, no-store")
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/pdf")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Disposition", f'inline; filename="{filename}"')
+        self.send_header("Cache-Control", "private, no-cache, no-store")
+        self.send_header("ETag", etag)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", "sandbox")
+        self.end_headers()
+        self.wfile.write(data)
+
     def _handle_order_create(self):
         actor = self._order_user()
         if not (self._has_tool("orders") or self._has_tool("intake")):
@@ -5022,7 +5433,7 @@ footer{{margin-top:34px;color:var(--muted);font-size:12.5px;
                 "price_inr, notes, status, drive_link, photo_links, local_photos, case_style, "
                 "dial_colour, dial_style, case_colour, movement, watch_size, shopify_name, "
                 "ref_code, is_stock, financial_status, supplier_visible, shipment_id, bill_id, "
-                "shopify_order_id, sale_total_paise "
+                "shopify_order_id, shopify_cancelled_at, sale_total_paise "
                 "FROM orders WHERE COALESCE(local_hidden,0)=0 "
                 "ORDER BY id DESC LIMIT 100").fetchall()
             receipts = {}
@@ -5041,6 +5452,8 @@ footer{{margin-top:34px;color:var(--muted);font-size:12.5px;
                             "amount_paise": receipt["amount_paise"],
                             "account": receipt["account_code"],
                         }
+            outbound_badges = outbound_fulfillment.parcel_badges(
+                conn, [row["id"] for row in rows])
         except sqlite3.OperationalError as e:
             conn.close()
             self._json(500, {"error": str(e)})
@@ -5051,6 +5464,13 @@ footer{{margin-top:34px;color:var(--muted);font-size:12.5px;
         out = []
         for row in rows:
             order = dict(row)
+            order.update(outbound_badges.get(order["id"], {
+                "outbound_tracked": False,
+                "parcel_count": 0,
+                "parcel_codes": [],
+                "parcel_statuses": [],
+                "costs_finalized_at": None,
+            }))
             try:
                 photo_names = json.loads(order.get("local_photos") or "[]")
             except (json.JSONDecodeError, TypeError):
@@ -5140,6 +5560,7 @@ footer{{margin-top:34px;color:var(--muted);font-size:12.5px;
                 "SELECT COUNT(*) n FROM orders WHERE COALESCE(is_stock,0)=1 "
                 "AND status!='cancelled' AND (financial_status IS NULL OR "
                 "LOWER(financial_status) NOT IN ('refunded','voided')) "
+                "AND NULLIF(TRIM(COALESCE(shopify_cancelled_at,'')),'') IS NULL "
                 "AND COALESCE(local_hidden,0)=0").fetchone()["n"]
             ncust = conn.execute("SELECT COUNT(*) n FROM customers").fetchone()["n"]
             top_products = [dict(r) for r in conn.execute(
@@ -6620,7 +7041,7 @@ footer{{margin-top:34px;color:var(--muted);font-size:12.5px;
     # bank charges and transfer fees included, not the market rate — so a
     # rupee figure here means the same thing as the same figure shown
     # anywhere else in the OS.
-    _USD_INR = 100.0
+    _USD_INR = float(outbound_fulfillment.REVIEWED_USD_INR)
     _MONEY_LIMIT = 1_000_000_000.0
     _MONEY_CURRENCIES = frozenset(("INR", "USD"))
 
@@ -9985,6 +10406,16 @@ footer{{margin-top:34px;color:var(--muted);font-size:12.5px;
             self._handle_order_photos_update()
         elif path == "/orders/items/relabel":
             self._handle_order_items_relabel()
+        elif path == "/outbound/parcel/create":
+            self._handle_outbound_parcel_create()
+        elif path == "/outbound/parcel/update":
+            self._handle_outbound_parcel_update()
+        elif path == "/outbound/direct-cost":
+            self._handle_outbound_direct_cost()
+        elif path == "/outbound/costs-finalize":
+            self._handle_outbound_costs_finalize()
+        elif path == "/outbound/label/upload":
+            self._handle_outbound_label_upload()
         elif path == "/supplier/status":
             self._handle_supplier_status()
         elif path == "/supplier/photos/update":

@@ -360,9 +360,102 @@ OF_CSS = r"""
   .pay-totals .due b{color:var(--accent);font-size:15px;}
   .pay-totals .over b{color:var(--bad);}
   .pay-shopify{font-size:11.5px;color:var(--muted);line-height:1.45;margin:10px 2px 0;}
+
+  /* Outbound fulfilment is deliberately separate from the build supplier.
+     A watch can be finished while its customer parcel is still a draft, and
+     one order may have several manually-created parcels. */
+  .parcelcell{display:block;min-width:150px;width:100%;text-align:left;border:1px solid var(--border);
+    background:var(--card);color:var(--ink);border-radius:8px;padding:7px 9px;cursor:pointer;
+    font:inherit;line-height:1.3;transition:border-color .13s,background .13s;}
+  .parcelcell:hover{border-color:var(--accent);background:var(--accent-bg);}
+  .parcelcell.loading{color:var(--muted);}
+  .parcel-badge{display:inline-block;font-size:10px;font-weight:750;text-transform:uppercase;
+    letter-spacing:.04em;border-radius:999px;padding:3px 7px;background:var(--card-2);color:var(--muted);}
+  .parcel-badge.live{background:var(--good-bg);color:var(--good);}
+  .parcel-badge.multi{background:var(--accent-bg);color:var(--accent);}
+  .parcel-codes{display:block;margin-top:4px;font-size:10.5px;color:var(--muted);
+    max-width:190px;white-space:normal;overflow-wrap:anywhere;}
+  .parcel-statuses{display:block;margin-top:2px;font-size:10.5px;color:var(--muted);}
+  .ship-dialog{width:min(980px,100%);}
+  .ship-intro{display:flex;align-items:flex-start;gap:12px;padding:13px 14px;
+    border:1px solid var(--border);border-radius:var(--r-s);background:var(--card-2);
+    margin-bottom:16px;}
+  .ship-intro .sp{flex:1;}
+  .ship-intro b{display:block;font-size:14px;color:var(--ink);}
+  .ship-intro p{font-size:12px;color:var(--muted);line-height:1.5;margin:4px 0 0;}
+  .ship-state{display:inline-block;font-size:10.5px;font-weight:750;text-transform:uppercase;
+    letter-spacing:.04em;border-radius:999px;padding:4px 8px;background:var(--card);color:var(--muted);
+    white-space:nowrap;}
+  .ship-state.ready{background:var(--good-bg);color:var(--good);}
+  .ship-state.draft{background:var(--accent-bg);color:var(--accent);}
+  .ship-section{margin-top:18px;}
+  .ship-section-head{display:flex;align-items:center;gap:9px;margin-bottom:10px;flex-wrap:wrap;}
+  .ship-section-head h3{font-size:14.5px;color:var(--ink);margin:0;}
+  .ship-section-head .sp{flex:1;}
+  .ship-section-head .o-sub{margin:0;}
+  .ship-untracked{border:1px dashed var(--border-2);border-radius:var(--r-s);padding:11px 13px;
+    color:var(--muted);font-size:12.5px;line-height:1.5;margin-bottom:14px;}
+  .ship-untracked b{color:var(--ink);}
+  .ship-metrics{display:grid;grid-template-columns:repeat(5,minmax(120px,1fr));gap:8px;}
+  .ship-metric{border:1px solid var(--border);border-radius:var(--r-s);padding:10px 11px;
+    min-width:0;background:var(--card);}
+  .ship-metric span{display:block;color:var(--muted);font-size:10.5px;line-height:1.35;
+    text-transform:uppercase;letter-spacing:.035em;}
+  .ship-metric b{display:block;color:var(--ink);font-size:15px;margin-top:4px;
+    font-variant-numeric:tabular-nums;overflow-wrap:anywhere;}
+  .ship-metric.profit b{color:var(--good);}
+  .ship-metric.profit.loss b{color:var(--bad);}
+  .ship-metric.due b{color:var(--accent);}
+  .ship-summary-note{grid-column:1/-1;border:1px dashed var(--border-2);border-radius:var(--r-s);
+    padding:9px 11px;color:var(--muted);font-size:11.5px;line-height:1.45;background:var(--card-2);}
+  .ship-summary-note.bad{border-color:var(--bad);color:var(--bad);}
+  .ship-sync{font-size:11.5px;color:var(--muted);line-height:1.45;margin-top:5px;}
+  .ship-sync a{color:var(--accent);font-weight:650;}
+  .ship-sync.bad{color:var(--bad);}
+  .parcel-card,.cost-card,.create-parcel{border:1px solid var(--border);border-radius:var(--r-s);
+    background:var(--card);padding:14px;margin-bottom:10px;}
+  .parcel-card.exception{border-color:var(--bad);}
+  .parcel-head{display:flex;align-items:flex-start;gap:9px;margin-bottom:12px;flex-wrap:wrap;}
+  .parcel-head b{font-size:14px;color:var(--ink);}
+  .parcel-head .sp{flex:1;}
+  .linked-orders{font-size:11.5px;color:var(--muted);line-height:1.45;margin-top:3px;}
+  .linked-orders strong{color:var(--ink);}
+  .parcel-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:11px;}
+  .parcel-grid .of-field{margin:0;}
+  .parcel-grid .span2{grid-column:span 2;}
+  .parcel-grid .span3{grid-column:1/-1;}
+  .parcel-costs{border-top:1px solid var(--border);margin-top:13px;padding-top:13px;}
+  .paidline{display:flex;align-items:center;gap:8px;margin-top:7px;flex-wrap:wrap;}
+  .paidline label{display:flex;align-items:center;gap:5px;font-size:11.5px;color:var(--muted);
+    cursor:pointer;text-transform:none;letter-spacing:0;margin:0;}
+  .paidline input[type=checkbox]{width:16px;height:16px;accent-color:var(--accent);}
+  .paidline .pin{width:120px;padding:7px 9px;}
+  .paid-at{font-size:10.5px;color:var(--muted);}
+  .parcel-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:13px;flex-wrap:wrap;}
+  .label-line{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}
+  .label-line a{font-size:12.5px;color:var(--accent);font-weight:650;}
+  .label-name{font-size:11.5px;color:var(--muted);overflow-wrap:anywhere;}
+  .cost-card{display:grid;grid-template-columns:1.1fr 1.6fr 1fr 1fr auto;gap:9px;align-items:end;}
+  .cost-card .of-field{margin:0;}
+  .cost-card .btn{margin-bottom:1px;}
+  .create-parcel[hidden]{display:none;}
+  .shipping-link{display:flex;align-items:center;gap:12px;padding:12px 13px;
+    border:1px solid var(--border);border-radius:var(--r-s);background:var(--card-2);}
+  .shipping-link div{flex:1;min-width:0;}
+  .shipping-link b{display:block;font-size:13.5px;color:var(--ink);}
+  .shipping-link span{display:block;font-size:11.5px;color:var(--muted);margin-top:3px;line-height:1.4;}
+  .ship-error{padding:16px;border:1px solid var(--bad);background:var(--bad-bg);color:var(--bad);
+    border-radius:var(--r-s);font-size:13px;line-height:1.5;}
   @media(max-width:600px){
     .omodal{padding:0;align-items:flex-end;}
     .odialog{width:100%;max-height:94vh;border-radius:18px 18px 0 0;padding:17px 15px;}
+    .ship-intro{display:block;}
+    .ship-intro .ship-state{margin-top:9px;}
+    .ship-metrics{grid-template-columns:1fr 1fr;}
+    .parcel-grid{grid-template-columns:1fr;gap:10px;}
+    .parcel-grid .span2,.parcel-grid .span3{grid-column:auto;}
+    .cost-card{grid-template-columns:1fr;}
+    .shipping-link{align-items:flex-start;flex-direction:column;}
   }
 
   /* bulk add rows */
@@ -859,6 +952,23 @@ function specOf(o){
     .map(function(k){return o[k];}).filter(Boolean).join(' · ');
 }
 var orderRows={}, CAN_MANAGE_PAYMENTS=false, paymentOpenRevision='';
+var CAN_MANAGE_OUTBOUND=false, CAN_MANAGE_COSTS=false;
+var outboundSummaryCache={}, outboundCacheAt={}, parcelObserver=null;
+var shippingPayload=null, shippingOpenGeneration=0, shippingReturnFocus=null;
+var shippingNeedsInitialFocus=false, shippingBaseline=null;
+var pendingCreateLabelFile=null, orderEditBaseline='';
+var OUTBOUND_STATUSES=['draft','ready_to_pack','packed','pickup_scheduled','handed_over',
+  'in_transit','delivered','exception','cancelled'];
+var OUTBOUND_ROUTES=['network21_surface','external_pickup'];
+var OUTBOUND_TRANSITIONS={
+  draft:['ready_to_pack','cancelled'],ready_to_pack:['packed','exception','cancelled'],
+  packed:['pickup_scheduled','handed_over','in_transit','exception','cancelled'],
+  pickup_scheduled:['handed_over','exception','cancelled'],handed_over:['in_transit','exception'],
+  in_transit:['delivered','exception'],exception:['in_transit','delivered','cancelled'],
+  delivered:[],cancelled:[]
+};
+var OUTBOUND_COST_TYPES=['ledger_parts','inbound_freight_customs_fx','packaging',
+  'payment_fee','refund','other'];
 var paymentOpenCalculatedTotal=null, paymentOpenOriginalTotal=null;
 var editPhotos=[], editPhotoRemove=[], editPhotoAdds=[];
 var editPhotoContext='order', editUploadsPending=0;
@@ -995,16 +1105,34 @@ function openOrderEdit(id){
   editVal('e-dial-colour',o.dial_colour);editVal('e-dial-style',o.dial_style);
   editVal('e-case-colour',o.case_colour);editVal('e-movement',o.movement);
   editVal('e-size',o.watch_size);$('e-stock').checked=!!Number(o.is_stock);
+  var outbound=summaryFromOrder(o), parcelCount=outbound&&Number(outbound.parcel_count||0);
+  $('e-shipping-summary').textContent=outbound
+    ?(parcelCount?parcelCount+' customer parcel'+(parcelCount===1?'':'s')+' · '+
+      ((outbound.parcel_codes||[]).join(' · ')||'open details')
+      :(outbound.tracked===false?'Not tracked before shipping launch':'No customer parcel yet'))
+    :'Open outbound shipping to load parcel details.';
+  $('e-open-shipping').dataset.orderId=o.id;
   loadEditPhotos(o,'order');
+  orderEditBaseline=orderEditSnapshot();
   $('order-edit').hidden=false;
   document.body.style.overflow='hidden';
   setTimeout(function(){$('e-cust').focus();},0);
 }
-function closeOrderEdit(){
-  if(editUploadsPending){toast('Wait for the image upload to finish');return;}
+function orderEditSnapshot(){
+  var id=Number($('e-id').value||0);
+  return JSON.stringify({
+    patch:orderEditPatch(id),remove:editPhotoRemove.slice(),
+    adds:editPhotoAdds.map(function(x){return x.path;})
+  });
+}
+function closeOrderEdit(force){
+  if(editUploadsPending){toast('Wait for the image upload to finish');return false;}
+  if(!force&&orderEditBaseline&&orderEditSnapshot()!==orderEditBaseline&&
+      !confirm('Discard the unsaved order changes?'))return false;
   $('order-edit').hidden=true;
   document.body.style.overflow='';
-  releaseEditPhotoUrls();editPhotos=[];
+  releaseEditPhotoUrls();editPhotos=[];orderEditBaseline='';
+  return true;
 }
 function openPhotoManager(id){
   var o=orderRows[id];if(!o)return;
@@ -1069,13 +1197,13 @@ async function saveOrderEdit(){
         photo_paths:editPhotoAdds.map(function(x){return x.path;}),
         expected_revision:(orderRows[id]&&orderRows[id].photo_rev)||''});
     }
-    closeOrderEdit();
+    closeOrderEdit(true);
     await loadOrders();
     loaded.customers=false;loaded.selling=false;
     toast('Order updated'+((d.warnings||[]).length?' · '+d.warnings[0]:''));
   }catch(e){
     if(e.data&&Object.prototype.hasOwnProperty.call(e.data,'photo_rev')){
-      closeOrderEdit();await loadOrders();
+      closeOrderEdit(true);await loadOrders();
     }
     toast(e.message);
   }
@@ -1181,6 +1309,598 @@ async function savePayment(){
   }
   btn.disabled=false;btn.textContent='Save payment';
 }
+
+/* ---------------- outbound shipping and order economics ----------------
+   These records describe the customer parcel, never the supplier's inbound
+   build shipment. Operational parcel fields are available to the Orders role;
+   direct costs and profit are only rendered after the API confirms admin cost
+   access. Receiving-account details are intentionally absent here. */
+function enumValues(list,fallback){
+  if(!Array.isArray(list)||!list.length)return fallback.slice();
+  return list.map(function(x){return typeof x==='string'?x:(x&&x.value);}).filter(Boolean);
+}
+function enumLabel(v){
+  var labels={
+    network21_surface:'Network 21 surface',external_pickup:'External carrier pickup',
+    ready_to_pack:'Ready to pack',pickup_scheduled:'Pickup scheduled',handed_over:'Handed over',
+    in_transit:'In transit',ledger_parts:'Ledger parts',
+    inbound_freight_customs_fx:'Inbound freight, customs & FX',payment_fee:'Payment fee'
+  };
+  if(labels[v])return labels[v];
+  return String(v||'').replace(/_/g,' ').replace(/(^|\s)\S/g,function(c){return c.toUpperCase();});
+}
+function optionList(values,current){
+  return values.map(function(v){return '<option value="'+esc(v)+'"'+(v===current?' selected':'')+'>'+esc(enumLabel(v))+'</option>';}).join('');
+}
+function paiseFieldValue(v){
+  if(v===null||v===undefined||v==='')return '';
+  return (Number(v)/100).toFixed(2).replace(/\.00$/,'');
+}
+function readPaiseInput(id){
+  var raw=$(id).value.trim();if(!raw)return 0;
+  var n=Number(raw);return Number.isFinite(n)&&n>=0?Math.round(n*100):NaN;
+}
+function orderNoForId(id){
+  var o=orderRows[Number(id)];return o?String(orderNo(o)):String(id);
+}
+function parseLinkedOrders(raw){
+  var out=[],invalid=[];
+  String(raw||'').split(/[\s,]+/).forEach(function(part){
+    var rawToken=part.trim();if(!rawToken)return;
+    var id=0,internal=rawToken.match(/^id:([1-9]\d*)$/i);
+    if(internal){
+      id=Number(internal[1]);
+    }else{
+      var token=rawToken.replace(/^#/,'');
+      Object.keys(orderRows).some(function(k){
+        var o=orderRows[k];
+        if(String(orderNo(o))===token){id=Number(o.id);return true;}
+        return false;
+      });
+    }
+    if(id&&out.indexOf(id)<0)out.push(id);else if(!id)invalid.push(rawToken);
+  });
+  return {ids:out,invalid:invalid};
+}
+function summaryFromOrder(o){
+  if(!o)return null;
+  if(o.outbound_summary)return o.outbound_summary;
+  if(Object.prototype.hasOwnProperty.call(o,'parcel_count')||
+      Object.prototype.hasOwnProperty.call(o,'outbound_tracked')){
+    return {
+      order_id:o.id,order_no:orderNo(o),tracked:Object.prototype.hasOwnProperty.call(o,'outbound_tracked')?!!o.outbound_tracked:!!o.tracked,
+      parcel_count:Number(o.parcel_count||0),parcel_codes:o.parcel_codes||[],
+      parcel_statuses:o.parcel_statuses||[]
+    };
+  }
+  return outboundSummaryCache[o.id]||null;
+}
+function shippingCellInner(summary){
+  if(!summary)return '<span class="parcel-badge">Shipping</span><span class="parcel-codes">Open or scroll here to load</span>';
+  var count=Number(summary.parcel_count||0),codes=summary.parcel_codes||[],statuses=summary.parcel_statuses||[];
+  if(!Array.isArray(codes))codes=String(codes||'').split(',').filter(Boolean);
+  if(!Array.isArray(statuses))statuses=String(statuses||'').split(',').filter(Boolean);
+  if(summary.tracked===false&&!count){
+    return '<span class="parcel-badge">Not tracked</span><span class="parcel-codes">Not tracked before shipping launch</span>';
+  }
+  if(!count)return '<span class="parcel-badge">No parcels</span><span class="parcel-codes">Create customer shipment</span>';
+  var live=statuses.some(function(s){return ['draft','cancelled','delivered'].indexOf(s)<0;});
+  return '<span class="parcel-badge '+(count>1?'multi':(live?'live':''))+'">'+count+' parcel'+(count===1?'':'s')+'</span>'+
+    '<span class="parcel-codes">'+esc(codes.length?codes.join(' · '):'Parcel details')+'</span>'+
+    (statuses.length?'<span class="parcel-statuses">'+esc(statuses.map(enumLabel).join(' · '))+'</span>':'');
+}
+function shippingAccessibleName(summary,o){
+  var base='Outbound shipping for order '+orderNo(o);
+  if(!summary)return base+': details not loaded';
+  var count=Number(summary.parcel_count||0);
+  if(summary.tracked===false&&!count)return base+': not tracked before shipping launch';
+  if(!count)return base+': no customer parcels';
+  var codes=Array.isArray(summary.parcel_codes)?summary.parcel_codes:[];
+  var statuses=Array.isArray(summary.parcel_statuses)?summary.parcel_statuses:[];
+  return base+': '+count+' parcel'+(count===1?'':'s')+
+    (codes.length?', '+codes.join(', '):'')+
+    (statuses.length?', '+statuses.map(enumLabel).join(', '):'');
+}
+function shippingCell(o){
+  var summary=summaryFromOrder(o);
+  return '<button type="button" class="parcelcell'+(summary?'':' loading')+'" data-ship="'+o.id+'" aria-label="'+esc(shippingAccessibleName(summary,o))+'">'+shippingCellInner(summary)+'</button>';
+}
+function cacheOutboundPayload(d){
+  (d.order_summaries||[]).forEach(function(s){
+    outboundSummaryCache[s.order_id]=s;outboundCacheAt[s.order_id]=Date.now();
+  });
+}
+async function hydrateShippingBadge(button){
+  var id=Number(button.dataset.ship);if(!id||button.dataset.loading==='1')return;
+  if(outboundSummaryCache[id]&&Date.now()-(outboundCacheAt[id]||0)<120000){
+    button.innerHTML=shippingCellInner(outboundSummaryCache[id]);button.classList.remove('loading');return;
+  }
+  button.dataset.loading='1';
+  try{
+    var d=await api('/outbound/parcels?order_id='+encodeURIComponent(id));
+    cacheOutboundPayload(d);
+    var s=outboundSummaryCache[id];
+    if(button.isConnected){button.innerHTML=shippingCellInner(s);button.setAttribute('aria-label',shippingAccessibleName(s,orderRows[id]||{id:id}));button.classList.remove('loading');}
+  }catch(e){
+    if(button.isConnected){button.innerHTML='<span class="parcel-badge">Shipping</span><span class="parcel-codes">Open details</span>';button.classList.remove('loading');}
+  }
+  delete button.dataset.loading;
+}
+function observeShippingBadges(){
+  if(parcelObserver)parcelObserver.disconnect();
+  var cells=Array.prototype.slice.call($('list').querySelectorAll('[data-ship]'));
+  if(!('IntersectionObserver' in window)){cells.slice(0,20).forEach(hydrateShippingBadge);return;}
+  parcelObserver=new IntersectionObserver(function(entries){
+    entries.forEach(function(entry){if(entry.isIntersecting){parcelObserver.unobserve(entry.target);hydrateShippingBadge(entry.target);}});
+  },{rootMargin:'300px 0px'});
+  cells.forEach(function(c){parcelObserver.observe(c);});
+}
+function currentShippingOrderId(){return Number($('ship-order-id').value||0);}
+function shippingFormState(){
+  var state={__create_open:!$('create-parcel').hidden};
+  $('ship-workspace').querySelectorAll('input[id],select[id],textarea[id]').forEach(function(el){
+    if(el.type==='file'||el.id==='ship-order-id')return;
+    state[el.id]=(el.type==='checkbox'||el.type==='radio')?!!el.checked:String(el.value||'');
+  });
+  return state;
+}
+function shippingUnsavedPatch(excludedPrefixes){
+  var current=shippingFormState(),baseline=shippingBaseline||{},patch={};
+  excludedPrefixes=excludedPrefixes||[];
+  Object.keys(current).forEach(function(key){
+    var excluded=excludedPrefixes.some(function(prefix){
+      return key.indexOf(prefix)===0||(prefix==='pc-'&&key.indexOf('__create_')===0);
+    });
+    if(!excluded&&JSON.stringify(current[key])!==JSON.stringify(baseline[key]))patch[key]=current[key];
+  });
+  if(pendingCreateLabelFile&&excludedPrefixes.indexOf('pc-')<0){
+    patch.__create_label_file=pendingCreateLabelFile;
+  }
+  return patch;
+}
+function restoreShippingPatch(patch){
+  patch=patch||{};
+  Object.keys(patch).forEach(function(key){
+    if(key==='__create_open'){$('create-parcel').hidden=!patch[key];return;}
+    if(key==='__create_label_file'){
+      pendingCreateLabelFile=patch[key];
+      $('pc-label-name').textContent=pendingCreateLabelFile.name||'Selected PDF';
+      return;
+    }
+    var el=$(key);if(!el)return;
+    if(el.type==='checkbox'||el.type==='radio')el.checked=!!patch[key];else el.value=patch[key];
+  });
+  $('ship-parcels').querySelectorAll('select[id$="-route"]').forEach(function(route){
+    var hint=$(route.id.replace(/-route$/,'-label-hint'));
+    if(hint)hint.textContent=parcelLabelHint(route.value);
+  });
+  if(typeof syncCreateLabelHint==='function')syncCreateLabelHint();
+}
+function shippingHasUnsavedChanges(){
+  return Object.keys(shippingUnsavedPatch([])).length>0;
+}
+function setShipActionError(message){
+  var box=$('ship-action-error');box.textContent=message||'';box.hidden=!message;
+  if(message)setTimeout(function(){box.scrollIntoView({behavior:'smooth',block:'nearest'});},0);
+}
+function openShipping(id){
+  var o=orderRows[id];if(!o)return;
+  shippingReturnFocus=document.querySelector('[data-ship="'+id+'"]')||document.activeElement;
+  shippingNeedsInitialFocus=true;
+  $('ship-order-id').value=id;$('ship-title').textContent='Shipping & costs · order #'+orderNo(o);
+  $('ship-edit').hidden=false;document.body.style.overflow='hidden';
+  $('ship-content').innerHTML='<div class="empty">Loading outbound shipping…</div>';
+  $('ship-workspace').hidden=true;
+  $('create-parcel').hidden=true;setShipActionError('');
+  pendingCreateLabelFile=null;shippingBaseline=shippingFormState();
+  loadShipping(id,true);
+}
+function closeShipping(force){
+  if(!force&&shippingHasUnsavedChanges()&&!confirm(
+      'Discard unsaved shipping, tracking, note, or cost changes?'))return false;
+  shippingOpenGeneration++;
+  $('ship-edit').hidden=true;document.body.style.overflow='';shippingPayload=null;setShipActionError('');
+  pendingCreateLabelFile=null;shippingBaseline=null;
+  var target=shippingReturnFocus;shippingReturnFocus=null;
+  if(target&&target.isConnected)setTimeout(function(){target.focus();},0);
+  return true;
+}
+async function loadShipping(id,resetCreate,restorePatch,excludedPrefixes){
+  var generation=++shippingOpenGeneration;
+  try{
+    var d=await api('/outbound/parcels?order_id='+encodeURIComponent(id));
+    if(generation!==shippingOpenGeneration||currentShippingOrderId()!==id)return;
+    shippingPayload=d;cacheOutboundPayload(d);
+    CAN_MANAGE_OUTBOUND=d.can_manage_outbound!==false;
+    CAN_MANAGE_COSTS=!!d.can_manage_costs&&CAN_MANAGE_PAYMENTS;
+    OUTBOUND_STATUSES=enumValues(d.statuses,OUTBOUND_STATUSES);
+    OUTBOUND_ROUTES=enumValues(d.routes,OUTBOUND_ROUTES);
+    OUTBOUND_COST_TYPES=enumValues(d.cost_types,OUTBOUND_COST_TYPES);
+    if(d.status_transitions&&typeof d.status_transitions==='object')OUTBOUND_TRANSITIONS=d.status_transitions;
+    var latePatch=shippingUnsavedPatch(excludedPrefixes||[]);
+    Object.keys(latePatch).forEach(function(key){restorePatch=restorePatch||{};restorePatch[key]=latePatch[key];});
+    drawShipping(resetCreate,restorePatch);
+  }catch(e){
+    if(generation!==shippingOpenGeneration)return;
+    $('ship-workspace').hidden=true;
+    $('ship-content').innerHTML='<div class="ship-error">'+esc(e.message)+'<div style="margin-top:10px"><button type="button" class="btn sm" id="ship-retry">Retry</button></div></div>';
+    $('ship-retry').onclick=function(){
+      var patch=shippingUnsavedPatch([]);loadShipping(id,false,patch,[]);
+    };
+    setTimeout(function(){$('ship-retry').focus();},0);
+  }
+}
+function currentOrderSummary(){
+  var id=currentShippingOrderId(), summaries=(shippingPayload&&shippingPayload.order_summaries)||[];
+  return summaries.filter(function(s){return Number(s.order_id)===id;})[0]||outboundSummaryCache[id]||null;
+}
+function metric(label,value,cls,emptyText){
+  var shown=(value===null||value===undefined||value==='')?(emptyText||'—'):paiseMoney(Number(value));
+  return '<div class="ship-metric '+(cls||'')+'"><span>'+esc(label)+'</span><b>'+esc(shown)+'</b></div>';
+}
+function profitTone(value){
+  return 'profit'+(value!==null&&value!==undefined&&Number(value)<0?' loss':'');
+}
+function drawSummary(summary){
+  var host=$('ship-summary');
+  if(!CAN_MANAGE_COSTS){host.hidden=true;host.innerHTML='';return;}
+  var supplierPaidLabel='Supplier paid · allocated';
+  var supplierPaidContext='';
+  if(summary&&summary.supplier_cost_paid_known){
+    if(summary.supplier_payment_allocation==='acknowledged_bill_prorata'&&
+       summary.supplier_payment_allocation_ratio!==null&&
+       summary.supplier_payment_allocation_ratio!==undefined){
+      supplierPaidContext='<div class="ship-summary-note">Supplier paid is a COGS allocation based on '+
+        esc((Number(summary.supplier_payment_allocation_ratio)*100).toFixed(1).replace(/\.0$/,''))+ '% of the linked bill being paid; it is not a line-specific cash receipt.</div>';
+    }else if(summary.supplier_payment_allocation==='no_supplier_cost'){
+      supplierPaidContext='<div class="ship-summary-note">No supplier watch cost is recorded for this order.</div>';
+    }
+  }
+  var accountingWarnings=(summary&&summary.accounting_warnings)||[];
+  var collectionUnknown=!!(summary&&summary.tracked&&summary.collection_known===false);
+  host.hidden=false;
+  host.innerHTML=metric('Order value',summary&&summary.revenue_paise)+
+    metric('Amount collected',summary&&summary.collected_paise,'',
+      collectionUnknown?'Unknown · not backfilled':'—')+
+    metric('Balance due',summary&&summary.due_paise,'due',
+      collectionUnknown?'Unknown · not backfilled':'—')+
+    metric('Supplier · incurred',summary&&summary.supplier_cost_incurred_paise)+
+    metric(supplierPaidLabel,summary&&summary.supplier_cost_paid_paise,'',
+      summary&&summary.supplier_cost_paid_known===false?'Unknown · no settled bill allocation':'—')+
+    metric('Additional direct costs',summary&&summary.direct_cost_incurred_paise)+
+    metric('Additional costs · paid',summary&&summary.direct_cost_paid_paise)+
+    metric('Outbound shipping',summary&&summary.outbound_cost_incurred_paise)+
+    metric('Outbound shipping · paid',summary&&summary.outbound_cost_paid_paise)+
+    metric('Total direct cost',summary&&summary.total_cost_incurred_paise)+
+    metric('Total cost · paid',summary&&summary.total_cost_paid_paise,'',
+      summary&&summary.total_cost_paid_known===false?'Unknown · supplier payment allocation missing':'—')+
+    metric('Estimated profit',summary&&summary.estimated_profit_paise,profitTone(summary&&summary.estimated_profit_paise))+
+    metric('Final profit',summary&&summary.final_profit_paise,profitTone(summary&&summary.final_profit_paise))+
+    (collectionUnknown
+      ?'<div class="ship-summary-note">Customer payment is unknown for this older Shopify order. Labs OS will not guess it from a Paid label; exact net payment appears after Shopify supplies the new field.</div>'
+      :'')+
+    supplierPaidContext+
+    (accountingWarnings.length
+      ?'<div class="ship-summary-note bad"><b>Accounting warning:</b> '+esc(accountingWarnings.join(' '))+'</div>'
+      :'')+
+    ((summary&&summary.missing_cost_basis||[]).length
+      ?'<div class="ship-summary-note bad"><b>Profit incomplete:</b> '+esc(summary.missing_cost_basis.join('; '))+'</div>'
+      :'<div class="ship-summary-note">Profit is estimated until you mark all attributable costs complete.</div>');
+}
+function parcelReady(p){return !!p.ready_at||['draft','cancelled'].indexOf(p.status)<0;}
+function drawReadyPanel(parcels){
+  var terminal=parcels.filter(function(p){return ['delivered','cancelled'].indexOf(p.status)>=0;});
+  var active=parcels.filter(function(p){return parcelReady(p)&&['delivered','cancelled'].indexOf(p.status)<0;});
+  var drafts=parcels.filter(function(p){return p.status==='draft';});
+  var state=$('ship-ready-state'),button=$('ship-ready-action');
+  if(active.length){
+    state.textContent=active.length+' ready / active';state.className='ship-state ready';
+    button.textContent='Review parcels';button.disabled=false;
+    button.onclick=function(){$('ship-parcels-section').scrollIntoView({behavior:'smooth',block:'start'});};
+  }else if(drafts.length===1&&CAN_MANAGE_OUTBOUND){
+    state.textContent='Draft';state.className='ship-state draft';button.textContent='Mark ready';button.disabled=false;
+    button.onclick=function(){
+      var status=$('sp-'+drafts[0].id+'-status');if(status)status.value='ready_to_pack';
+      saveParcel(drafts[0].id);
+    };
+  }else if(drafts.length>1){
+    state.textContent=drafts.length+' drafts';state.className='ship-state draft';button.textContent='Review each parcel';button.disabled=false;
+    button.onclick=function(){$('ship-parcels-section').scrollIntoView({behavior:'smooth',block:'start'});};
+  }else if(terminal.length){
+    state.textContent=terminal.length+' completed';state.className='ship-state';button.textContent='Create another parcel';button.disabled=!CAN_MANAGE_OUTBOUND;
+    button.onclick=function(){showCreateParcel(false);};
+  }else{
+    state.textContent='No parcel';state.className='ship-state';button.textContent='Create ready parcel';button.disabled=!CAN_MANAGE_OUTBOUND;
+    button.onclick=function(){showCreateParcel(true);};
+  }
+}
+function labelLine(p){
+  var label=p.label||{};
+  if(!label.available)return '<span class="label-name">No shipping-label PDF uploaded</span>';
+  var href=label.download_url||API+'/outbound/label/'+p.id;
+  return '<a href="'+esc(href)+'" target="_blank" rel="noopener">Open label PDF ↗</a>'+
+    '<span class="label-name">'+esc(label.filename||'Shipping label')+'</span>';
+}
+function labelControls(p){
+  return labelLine(p)+'<button type="button" class="btn sm" data-pick-label="'+p.id+'">'+
+    (((p.label||{}).available?'Replace PDF':'Upload PDF'))+'</button><input type="file" id="sp-'+p.id+'-label" data-label-file="'+p.id+'" accept="application/pdf,.pdf">';
+}
+function parcelSheetState(p){
+  return parcelReady(p)
+    ?(p.sheet_synced_at?'Sent to Network 21 Sheet · '+when(p.sheet_synced_at):'Queued for Network 21 Sheet sync')
+    :'Not in the Network 21 Sheet yet';
+}
+function parcelStatusNeedsLabel(status){return ['draft','cancelled'].indexOf(status)<0;}
+function parcelLabelHint(route){
+  return route==='external_pickup'
+    ?'External pickup requires the carrier label PDF before Ready to pack.'
+    :'Label PDF is optional for Network 21 surface shipping.';
+}
+function paidControls(prefix,kind,incurred,paid,paidAt){
+  var full=Number(incurred||0)>0&&Number(paid||0)>=Number(incurred||0);
+  return '<div class="of-field"><label for="'+prefix+'-'+kind+'-paid">Paid amount</label>'+
+    '<div class="price-wrap"><span>&#8377;</span><input id="'+prefix+'-'+kind+'-paid" class="pin" type="number" min="0" step="0.01" value="'+esc(paiseFieldValue(paid))+'"></div>'+
+    '<div class="paidline"><label><input type="checkbox" data-full-paid="'+kind+'" data-prefix="'+prefix+'"'+(full?' checked':'')+'> Paid in full</label>'+
+    (paidAt?'<span class="paid-at">Recorded '+esc(when(paidAt))+'</span>':'')+'</div></div>';
+}
+function parcelStatusChoices(p){
+  var next=Array.isArray(p.allowed_statuses)?p.allowed_statuses:
+    (Array.isArray(OUTBOUND_TRANSITIONS[p.status])?OUTBOUND_TRANSITIONS[p.status]:[]);
+  if(p.route==='external_pickup'&&p.status==='packed')next=next.filter(function(s){return s!=='in_transit';});
+  return [p.status].concat(next.filter(function(s){return s!==p.status;}));
+}
+function parcelCard(p){
+  var prefix='sp-'+p.id,orderIds=(p.order_ids||[]).map(function(id){return 'id:'+id;}).join(', '),orderNos=p.order_nos||[];
+  var linked=orderNos.length?orderNos.map(function(n){return '#'+n;}).join(' · '):(p.order_ids||[]).map(function(id){return '#'+orderNoForId(id);}).join(' · ');
+  var sheetState=parcelSheetState(p);
+  var costs=CAN_MANAGE_COSTS?'<div class="parcel-costs"><div class="of-legend">Shipping costs</div><div class="parcel-grid">'+
+    '<div class="of-field"><label for="'+prefix+'-partner-cost">Network 21 packing / surface cost</label><div class="price-wrap"><span>&#8377;</span><input id="'+prefix+'-partner-cost" class="pin" type="number" min="0" step="0.01" value="'+esc(paiseFieldValue(p.partner_cost_paise))+'"></div></div>'+
+    paidControls(prefix,'partner',p.partner_cost_paise,p.partner_cost_paid_paise,p.partner_cost_paid_at)+
+    '<div class="of-field"><label for="'+prefix+'-carrier-cost">External carrier / label cost</label><div class="price-wrap"><span>&#8377;</span><input id="'+prefix+'-carrier-cost" class="pin" type="number" min="0" step="0.01" value="'+esc(paiseFieldValue(p.carrier_cost_paise))+'"></div></div>'+
+    paidControls(prefix,'carrier',p.carrier_cost_paise,p.carrier_cost_paid_paise,p.carrier_cost_paid_at)+
+    '<div class="of-field span3"><div class="o-sub">External pickup can include both a Network 21 packaging fee and the carrier or label cost. Profit includes both.</div></div>'+
+    '</div></div>':'';
+  return '<article class="parcel-card '+(p.status==='exception'?'exception':'')+'" data-parcel-card="'+p.id+'">'+
+    '<div class="parcel-head"><div><b>'+esc(p.parcel_code||('Parcel '+p.id))+'</b><div class="linked-orders"><strong>Linked orders:</strong> '+esc(linked||'None')+'</div><div class="linked-orders" data-parcel-sync="'+p.id+'">'+esc(sheetState)+'</div></div><span class="sp"></span><span class="pill '+stClass(p.status)+'">'+esc(enumLabel(p.status))+'</span></div>'+
+    '<div class="parcel-grid">'+
+      '<div class="of-field"><label for="'+prefix+'-orders">Linked orders (#number or id:123)</label><input id="'+prefix+'-orders" class="pin" value="'+esc(orderIds)+'"'+(p.status!=='draft'?' disabled':'')+'></div>'+
+      '<div class="of-field"><label for="'+prefix+'-tag">Physical name tag</label><input id="'+prefix+'-tag" class="pin" value="'+esc(p.name_tag||'')+'"></div>'+
+      '<div class="of-field"><label for="'+prefix+'-status">Parcel status</label><select id="'+prefix+'-status" class="pin"'+(parcelStatusChoices(p).length===1?' disabled':'')+'>'+optionList(parcelStatusChoices(p),p.status)+'</select></div>'+
+      '<div class="of-field"><label for="'+prefix+'-route">Route</label><select id="'+prefix+'-route" class="pin"'+(p.status!=='draft'?' disabled':'')+'>'+optionList(OUTBOUND_ROUTES,p.route)+'</select></div>'+
+      '<div class="of-field"><label for="'+prefix+'-carrier">Carrier</label><input id="'+prefix+'-carrier" class="pin" value="'+esc(p.carrier||'')+'" placeholder="e.g. Delhivery"></div>'+
+      '<div class="of-field"><label for="'+prefix+'-tracking">Tracking ID</label><input id="'+prefix+'-tracking" class="pin" value="'+esc(p.tracking_id||'')+'"></div>'+
+      '<div class="of-field span3"><label for="'+prefix+'-note">Partner note</label><textarea id="'+prefix+'-note" class="pin">'+esc(p.partner_note||'')+'</textarea></div>'+
+      '<div class="of-field span3"><label>Shipping-label PDF</label><div class="label-line">'+labelControls(p)+'</div><div class="attr-hint" id="'+prefix+'-label-hint">'+esc(parcelLabelHint(p.route))+'</div></div>'+
+    '</div>'+costs+
+    '<div class="parcel-actions"><button type="button" class="btn primary" data-save-parcel="'+p.id+'" style="width:auto;margin:0;padding:10px 15px;font-size:13.5px"'+(CAN_MANAGE_OUTBOUND?'':' disabled')+'>Save parcel</button></div></article>';
+}
+function drawParcels(parcels){
+  $('ship-parcels').innerHTML=parcels.length?parcels.map(parcelCard).join(''):'<div class="empty">No customer parcels yet. Create one when this order is ready to leave.</div>';
+  $('ship-parcel-count').textContent=parcels.length+' parcel'+(parcels.length===1?'':'s');
+  $('ship-new-parcel').hidden=!CAN_MANAGE_OUTBOUND;
+  wireParcelCards();
+}
+function directCostCard(c){
+  var prefix='dc-'+c.id;
+  return '<div class="cost-card" data-cost-card="'+c.id+'">'+
+    '<div class="of-field"><label for="'+prefix+'-type">Cost type</label><select id="'+prefix+'-type" class="pin">'+optionList(OUTBOUND_COST_TYPES,c.cost_type)+'</select></div>'+
+    '<div class="of-field"><label for="'+prefix+'-desc">Description</label><input id="'+prefix+'-desc" class="pin" value="'+esc(c.description||'')+'"></div>'+
+    '<div class="of-field"><label for="'+prefix+'-incurred">Incurred</label><div class="price-wrap"><span>&#8377;</span><input id="'+prefix+'-incurred" class="pin" type="number" min="0" step="0.01" value="'+esc(paiseFieldValue(c.incurred_paise))+'"></div></div>'+
+    '<div class="of-field"><label for="'+prefix+'-paid">Paid</label><div class="price-wrap"><span>&#8377;</span><input id="'+prefix+'-paid" class="pin" type="number" min="0" step="0.01" value="'+esc(paiseFieldValue(c.paid_paise))+'"></div>'+
+      (c.excluded_from_profit?'<div class="attr-hint" style="color:var(--bad)">Excluded from profit because Shopify revenue is already net of this refund.</div>':'')+'</div>'+
+    '<button type="button" class="btn sm" data-save-cost="'+c.id+'">Save</button></div>';
+}
+function drawDirectCosts(summary){
+  var section=$('ship-costs-section');section.hidden=!CAN_MANAGE_COSTS;
+  if(!CAN_MANAGE_COSTS)return;
+  var costs=(summary&&summary.direct_costs)||[];
+  $('ship-cost-list').innerHTML=costs.length?costs.map(directCostCard).join(''):'<div class="empty">No additional direct costs recorded.</div>';
+  $('new-cost-type').innerHTML=optionList(OUTBOUND_COST_TYPES,$('new-cost-type').value||OUTBOUND_COST_TYPES[0]);
+  var finalized=!!(summary&&summary.costs_finalized_at),btn=$('finalize-costs');
+  btn.textContent=finalized?'Reopen costs':'Mark costs complete';btn.dataset.finalized=finalized?'1':'0';
+  var missing=(summary&&summary.missing_cost_basis)||[];
+  btn.disabled=!finalized&&(!(summary&&summary.tracked)||missing.length>0||summary.estimated_profit_paise===null||summary.estimated_profit_paise===undefined);
+  btn.title=btn.disabled?(missing.length?'Cannot finalize: '+missing.join('; '):'Add a parcel or direct cost before finalizing'):'';
+  $('costs-finalized-note').textContent=finalized?'Completed '+when(summary.costs_finalized_at):'Estimated until all direct costs are complete';
+  $('ship-cost-list').querySelectorAll('[data-save-cost]').forEach(function(b){b.onclick=function(){saveDirectCost(Number(b.dataset.saveCost));};});
+}
+function drawNetwork21Sync(){
+  var host=$('ship-sync'),sync=(shippingPayload&&shippingPayload.network21_sync)||{};
+  var url=/^https:\/\/docs\.google\.com\/spreadsheets\//.test(String(sync.sheet_url||''))?sync.sheet_url:'';
+  var link=url?' <a href="'+esc(url)+'" target="_blank" rel="noopener">Open Network 21 Sheet ↗</a>':'';
+  host.className='ship-sync'+(sync.ok===false?' bad':'');
+  if(!sync.configured){host.innerHTML='Network 21 Sheet is not configured yet.';return;}
+  if(!sync.partner_configured){host.innerHTML='Private Sheet ready; partner Google email still needs to be shared.'+link;return;}
+  if(sync.ok===true){host.innerHTML='Sheet sync healthy'+(sync.last_attempt_at?' · '+esc(when(sync.last_attempt_at)):'')+'.'+link;return;}
+  if(sync.ok===false){host.innerHTML='Sheet sync needs attention'+(sync.detail?': '+esc(sync.detail):'.')+link;return;}
+  host.innerHTML='Network 21 Sheet configured; first sync pending.'+link;
+}
+function drawShipping(resetCreate,restorePatch){
+  var summary=currentOrderSummary(),parcels=(shippingPayload&&shippingPayload.parcels)||[];
+  $('ship-content').innerHTML='';
+  $('ship-workspace').hidden=false;
+  $('ship-untracked').hidden=!(summary&&summary.tracked===false);
+  drawNetwork21Sync();drawSummary(summary);drawReadyPanel(parcels);drawParcels(parcels);drawDirectCosts(summary);
+  $('create-parcel').hidden=true;resetCreateParcel();
+  shippingBaseline=shippingFormState();restoreShippingPatch(restorePatch);
+  if(shippingNeedsInitialFocus){shippingNeedsInitialFocus=false;setTimeout(function(){$('ship-close').focus();},0);}
+}
+function resetCreateParcel(){
+  var id=currentShippingOrderId(),o=orderRows[id];
+  $('pc-orders').value='id:'+id;
+  $('pc-tag').value=o?String(o.customer_name||('Order '+orderNo(o))):'';
+  $('pc-route').innerHTML=optionList(OUTBOUND_ROUTES,'network21_surface');
+  $('pc-status').innerHTML=optionList(['draft','ready_to_pack'],'draft');
+  ['pc-carrier','pc-tracking','pc-note','pc-partner-cost','pc-partner-paid','pc-carrier-cost','pc-carrier-paid'].forEach(function(k){$(k).value='';});
+  $('pc-partner-full').checked=false;$('pc-carrier-full').checked=false;
+  $('pc-label').value='';$('pc-label-name').textContent='No PDF selected';
+  pendingCreateLabelFile=null;
+  $('pc-private').hidden=!CAN_MANAGE_COSTS;
+  if(typeof syncCreateLabelHint==='function')syncCreateLabelHint();
+}
+function showCreateParcel(ready){
+  resetCreateParcel();$('create-parcel').hidden=false;
+  $('pc-status').value=ready?'ready_to_pack':'draft';
+  $('create-parcel').scrollIntoView({behavior:'smooth',block:'nearest'});
+  setTimeout(function(){$('pc-tag').focus();},0);
+}
+function parcelById(id){return ((shippingPayload&&shippingPayload.parcels)||[]).filter(function(p){return Number(p.id)===Number(id);})[0];}
+function syncFullPaid(prefix,kind,checked){
+  var cost=$(prefix+'-'+kind+'-cost'),paid=$(prefix+'-'+kind+'-paid');
+  if(!cost||!paid)return;paid.value=checked?cost.value:'';
+}
+function wireParcelCards(){
+  $('ship-parcels').querySelectorAll('[data-save-parcel]').forEach(function(b){b.onclick=function(){saveParcel(Number(b.dataset.saveParcel));};});
+  $('ship-parcels').querySelectorAll('[data-pick-label]').forEach(function(b){b.onclick=function(){$('sp-'+b.dataset.pickLabel+'-label').click();};});
+  $('ship-parcels').querySelectorAll('[data-label-file]').forEach(function(inp){
+    inp.onchange=function(){var f=inp.files&&inp.files[0];if(f)uploadParcelLabel(Number(inp.dataset.labelFile),f);inp.value='';};
+  });
+  $('ship-parcels').querySelectorAll('[data-full-paid]').forEach(function(ch){
+    ch.onchange=function(){syncFullPaid(ch.dataset.prefix,ch.dataset.fullPaid,ch.checked);};
+  });
+  ((shippingPayload&&shippingPayload.parcels)||[]).forEach(function(p){
+    var route=$('sp-'+p.id+'-route');if(route)route.onchange=function(){$('sp-'+p.id+'-label-hint').textContent=parcelLabelHint(route.value);};
+  });
+}
+function validCostPair(incurred,paid,label){
+  if(!Number.isFinite(incurred)||!Number.isFinite(paid)){setShipActionError('Enter valid '+label+' amounts.');return false;}
+  if(paid>incurred){setShipActionError(label+' paid cannot exceed the incurred cost.');return false;}
+  return true;
+}
+async function saveParcel(id){
+  var p=parcelById(id),prefix='sp-'+id,parsed=parseLinkedOrders($(prefix+'-orders').value),ids=parsed.ids;
+  setShipActionError('');
+  if(parsed.invalid.length){setShipActionError('Unknown order reference: '+parsed.invalid.join(', ')+'. Use #order-number or id:123.');return;}
+  if(!ids.length){setShipActionError('Link at least one Labs order.');return;}
+  if(!$(prefix+'-tag').value.trim()){setShipActionError('Add the physical name tag used on the parcel.');return;}
+  if($(prefix+'-route').value==='external_pickup'&&parcelStatusNeedsLabel($(prefix+'-status').value)&&!$(prefix+'-carrier').value.trim()){
+    setShipActionError('Name the external carrier before moving this parcel to '+enumLabel($(prefix+'-status').value)+'.');$(prefix+'-carrier').focus();return;
+  }
+  if($(prefix+'-route').value==='external_pickup'&&parcelStatusNeedsLabel($(prefix+'-status').value)&&!(p.label&&p.label.available)){
+    setShipActionError('Upload the external carrier label PDF before moving this parcel to '+enumLabel($(prefix+'-status').value)+'.');return;
+  }
+  var body={id:id,expected_updated_at:p&&p.updated_at,order_ids:ids,
+    name_tag:$(prefix+'-tag').value.trim(),route:$(prefix+'-route').value,
+    status:$(prefix+'-status').value,carrier:$(prefix+'-carrier').value.trim(),
+    tracking_id:$(prefix+'-tracking').value.trim(),partner_note:$(prefix+'-note').value.trim()};
+  if(CAN_MANAGE_COSTS){
+    var pi=readPaiseInput(prefix+'-partner-cost'),pp=readPaiseInput(prefix+'-partner-paid');
+    var ci=readPaiseInput(prefix+'-carrier-cost'),cp=readPaiseInput(prefix+'-carrier-paid');
+    if(!validCostPair(pi,pp,'Network 21 cost')||!validCostPair(ci,cp,'Carrier cost'))return;
+    body.partner_cost_paise=pi;body.partner_cost_paid_paise=pp;
+    body.carrier_cost_paise=ci;body.carrier_cost_paid_paise=cp;
+  }
+  var btn=$('ship-parcels').querySelector('[data-save-parcel="'+id+'"]');btn.disabled=true;btn.textContent='Saving…';
+  try{
+    await jpost('/outbound/parcel/update',body);
+    var queued=p&&p.status==='draft'&&body.status==='ready_to_pack';
+    await refreshShippingAndOrders(
+      queued?'Ready — queued for Network 21 Sheet sync':'Parcel updated',
+      ['sp-'+id+'-']);
+  }catch(e){setShipActionError(e.message);toast(e.message);btn.disabled=false;btn.textContent='Save parcel';}
+}
+async function uploadParcelLabel(id,file){
+  setShipActionError('');
+  if(!file||(!/\.pdf$/i.test(file.name)&&file.type!=='application/pdf')){setShipActionError('Shipping labels must be PDF files.');return;}
+  var fd=new FormData();fd.append('parcel_id',String(id));fd.append('label',file,file.name);
+  try{
+    var d=await api('/outbound/label/upload',{method:'POST',body:fd}),updated=d.parcel;
+    if(updated&&shippingPayload){
+      shippingPayload.parcels=(shippingPayload.parcels||[]).map(function(p){return Number(p.id)===id?updated:p;});
+      var card=$('ship-parcels').querySelector('[data-parcel-card="'+id+'"]');
+      if(card){
+        var line=card.querySelector('.label-line');if(line)line.innerHTML=labelControls(updated);
+        var sync=card.querySelector('[data-parcel-sync="'+id+'"]');if(sync)sync.textContent=parcelSheetState(updated);
+        wireParcelCards();
+      }
+    }
+    toast('Shipping-label PDF uploaded');
+  }catch(e){setShipActionError(e.message);toast(e.message);}
+}
+async function createParcel(){
+  var parsed=parseLinkedOrders($('pc-orders').value),ids=parsed.ids;setShipActionError('');
+  if(parsed.invalid.length){setShipActionError('Unknown order reference: '+parsed.invalid.join(', ')+'. Use #order-number or id:123.');$('pc-orders').focus();return;}
+  if(!ids.length){setShipActionError('Link at least one Labs order.');$('pc-orders').focus();return;}
+  if(!$('pc-tag').value.trim()){setShipActionError('Add the physical name tag sent with the parcel.');$('pc-tag').focus();return;}
+  var body={order_ids:ids,name_tag:$('pc-tag').value.trim(),route:$('pc-route').value,
+    status:$('pc-status').value,carrier:$('pc-carrier').value.trim(),tracking_id:$('pc-tracking').value.trim(),partner_note:$('pc-note').value.trim()};
+  if(body.route==='external_pickup'&&parcelStatusNeedsLabel(body.status)&&!body.carrier){setShipActionError('Name the external carrier before creating this parcel as '+enumLabel(body.status)+'.');$('pc-carrier').focus();return;}
+  var pi=0,pp=0,ci=0,cp=0;
+  if(CAN_MANAGE_COSTS){
+    pi=readPaiseInput('pc-partner-cost');pp=readPaiseInput('pc-partner-paid');
+    ci=readPaiseInput('pc-carrier-cost');cp=readPaiseInput('pc-carrier-paid');
+    if(!validCostPair(pi,pp,'Network 21 cost')||!validCostPair(ci,cp,'Carrier cost'))return;
+  }
+  var btn=$('pc-create'),file=pendingCreateLabelFile||($('pc-label').files&&$('pc-label').files[0]);
+  if(body.route==='external_pickup'&&parcelStatusNeedsLabel(body.status)&&!file){
+    setShipActionError('Choose the external carrier label PDF before creating this parcel as '+enumLabel(body.status)+'.');$('pc-label').focus();return;
+  }
+  var desiredStatus=body.status;
+  body.status='draft';
+  btn.disabled=true;btn.textContent='Creating…';
+  var createdId=0;
+  try{
+    var d=await jpost('/outbound/parcel/create',body),parcel=d.parcel;createdId=parcel.id;
+    if(CAN_MANAGE_COSTS&&(pi||pp||ci||cp)){
+      parcel=(await jpost('/outbound/parcel/update',{id:parcel.id,expected_updated_at:parcel.updated_at,
+        partner_cost_paise:pi,partner_cost_paid_paise:pp,carrier_cost_paise:ci,carrier_cost_paid_paise:cp})).parcel;
+    }
+    if(file){
+      if(!/\.pdf$/i.test(file.name)&&file.type!=='application/pdf')throw new Error('Parcel was created, but the selected label was not a PDF.');
+      var fd=new FormData();fd.append('parcel_id',String(parcel.id));fd.append('label',file,file.name);
+      await api('/outbound/label/upload',{method:'POST',body:fd});
+    }
+    if(desiredStatus!=='draft'){
+      await jpost('/outbound/parcel/update',{id:parcel.id,status:desiredStatus});
+    }
+    $('create-parcel').hidden=true;await refreshShippingAndOrders(
+      desiredStatus==='ready_to_pack'?'Ready — queued for Network 21 Sheet sync':'Parcel created',
+      ['pc-']);
+  }catch(e){
+    var message=(createdId?'Parcel '+createdId+' was created, but the remaining update failed: ':'')+e.message;
+    setShipActionError(message);toast(message);
+    if(createdId)await refreshShippingAndOrders('', ['pc-']);
+  }
+  btn.disabled=false;btn.textContent='Create parcel';
+}
+function directCostBody(id){
+  var prefix=id?('dc-'+id):'new-cost',incurred=readPaiseInput(prefix+'-incurred'),paid=readPaiseInput(prefix+'-paid');
+  if(!validCostPair(incurred,paid,'Direct cost'))return null;
+  var body={order_id:currentShippingOrderId(),cost_type:$(prefix+'-type').value,
+    description:$(prefix+'-desc').value.trim(),incurred_paise:incurred,paid_paise:paid};
+  if(id){
+    var c=((currentOrderSummary()&&currentOrderSummary().direct_costs)||[]).filter(function(x){return Number(x.id)===id;})[0];
+    body.id=id;body.expected_updated_at=c&&c.updated_at;
+  }
+  return body;
+}
+async function saveDirectCost(id){
+  setShipActionError('');var body=directCostBody(id);if(!body)return;
+  try{await jpost('/outbound/direct-cost',body);await refreshShippingAndOrders('Direct cost updated',['dc-'+id+'-']);}
+  catch(e){setShipActionError(e.message);toast(e.message);}
+}
+async function addDirectCost(){
+  setShipActionError('');var body=directCostBody(0);if(!body)return;
+  if(!body.incurred_paise){setShipActionError('Enter the incurred direct cost.');return;}
+  try{
+    await jpost('/outbound/direct-cost',body);
+    ['new-cost-desc','new-cost-incurred','new-cost-paid'].forEach(function(k){$(k).value='';});
+    await refreshShippingAndOrders('Direct cost added',['new-cost-']);
+  }catch(e){setShipActionError(e.message);toast(e.message);}
+}
+async function toggleCostsFinalized(){
+  var btn=$('finalize-costs'),finalized=btn.dataset.finalized!=='1';setShipActionError('');
+  btn.disabled=true;
+  try{
+    await jpost('/outbound/costs-finalize',{order_id:currentShippingOrderId(),finalized:finalized});
+    await refreshShippingAndOrders(finalized?'Costs marked complete':'Costs reopened',[]);
+  }catch(e){setShipActionError(e.message);toast(e.message);btn.disabled=false;}
+}
+async function refreshShippingAndOrders(message,excludedPrefixes){
+  var id=currentShippingOrderId();delete outboundSummaryCache[id];delete outboundCacheAt[id];
+  var patch=shippingUnsavedPatch(excludedPrefixes||[]);
+  await loadShipping(id,false,patch,excludedPrefixes||[]);await loadOrders();if(message)toast(message);
+}
 function stClass(s){return String(s||'').replace(/[^a-z]/gi,'');}
 var ordersLoading=false, ordersReloadQueued=false;
 async function loadOrders(){
@@ -1195,7 +1915,7 @@ async function loadOrders(){
     if(!rows.length){$('list').innerHTML='<div class="empty">No orders yet — the first one you save shows up here.</div>';return;}
     $('list').innerHTML='<table class="dt"><thead><tr>'+
       '<th>#</th><th>Product</th><th>Status</th><th>Photos</th>'+
-      '<th>Qty</th><th>Price</th><th>Payment</th><th>Supplier</th>'+
+      '<th>Qty</th><th>Price</th><th>Payment</th><th>Build supplier</th><th>Outbound shipping</th>'+
       '<th>Customer</th><th>Ship to</th><th>Source</th><th>Logged</th><th></th></tr></thead><tbody>'+
       rows.map(function(o){
         var st=String(o.status||'pending'), spec=specOf(o), sent=!!Number(o.supplier_visible);
@@ -1221,6 +1941,7 @@ async function loadOrders(){
             (cancelled?' disabled title="Cancelled orders stay out of the supplier queue"':
              (sent&&!canRemove?' disabled title="Already in progress, shipped, or billed"':''))+'>'+
             (cancelled?'Not sent':(sent?'With supplier':'Send to supplier'))+'</button></td>'+
+          '<td data-l="Outbound shipping">'+shippingCell(o)+'</td>'+
           '<td data-l="Customer"><div class="o-strong">'+esc(o.customer_name||'')+
             (o.is_stock?' <span class="pill stock">stock</span>':'')+'</div>'+
             (o.customer_phone?'<div class="o-sub">'+esc(o.customer_phone)+'</div>':'')+
@@ -1253,6 +1974,10 @@ async function loadOrders(){
     $('list').querySelectorAll('[data-pay]').forEach(function(b){
       b.onclick=function(){openPayment(+b.dataset.pay);};
     });
+    $('list').querySelectorAll('[data-ship]').forEach(function(b){
+      b.onclick=function(){openShipping(+b.dataset.ship);};
+    });
+    observeShippingBadges();
     $('list').querySelectorAll('.rowdel').forEach(function(b){
       b.onclick=async function(){
         if(b.disabled)return;
@@ -1608,6 +2333,10 @@ function orderNo(o){return o.order_no||o.id;}
 $('e-cancel').onclick=closeOrderEdit;
 $('e-close').onclick=closeOrderEdit;
 $('e-save').onclick=saveOrderEdit;
+$('e-open-shipping').onclick=function(){
+  var id=Number(this.dataset.orderId||$('e-id').value);
+  if(closeOrderEdit())openShipping(id);
+};
 $('e-add-photo').onclick=function(){$('e-photo-input').click();};
 $('e-photo-input').onchange=function(){
   editPhotoContext='order';
@@ -1643,10 +2372,50 @@ $('p-fill').onclick=function(){
   $('p-balance').value=paymentValue(Math.max(total-advance,0));
   syncPaymentPreview();$('p-balance-account').focus();
 };
+$('ship-close').onclick=closeShipping;
+$('ship-done').onclick=closeShipping;
+$('ship-edit').querySelector('.omask').onclick=closeShipping;
+$('ship-new-parcel').onclick=function(){showCreateParcel(false);};
+$('pc-close').onclick=function(){resetCreateParcel();$('create-parcel').hidden=true;};
+$('pc-cancel').onclick=function(){resetCreateParcel();$('create-parcel').hidden=true;};
+$('pc-create').onclick=createParcel;
+$('pc-pick-label').onclick=function(){$('pc-label').click();};
+$('pc-label').onchange=function(){
+  var f=this.files&&this.files[0];pendingCreateLabelFile=f||null;
+  $('pc-label-name').textContent=f?f.name:'No PDF selected';
+};
+function syncCreateLabelHint(){
+  var external=$('pc-route').value==='external_pickup';
+  var active=parcelStatusNeedsLabel($('pc-status').value);
+  $('pc-label-hint').textContent=external
+    ?(active?'Required for an active external pickup parcel.':'Can be added later, before this external pickup parcel is marked Ready to pack.')
+    :'Optional for Network 21 surface shipping.';
+  $('pc-carrier').placeholder=external
+    ?(active?'Required before ready':'Can be added before ready')
+    :'Optional carrier note';
+}
+$('pc-route').onchange=syncCreateLabelHint;
+$('pc-status').onchange=syncCreateLabelHint;
+$('pc-partner-full').onchange=function(){syncFullPaid('pc','partner',this.checked);};
+$('pc-carrier-full').onchange=function(){syncFullPaid('pc','carrier',this.checked);};
+$('add-direct-cost').onclick=addDirectCost;
+$('finalize-costs').onclick=toggleCostsFinalized;
 document.addEventListener('keydown',function(e){
   if(e.key==='Escape'&&!$('order-edit').hidden)closeOrderEdit();
   if(e.key==='Escape'&&!$('photo-edit').hidden)closePhotoManager();
   if(e.key==='Escape'&&!$('payment-edit').hidden)closePayment();
+  if(e.key==='Escape'&&!$('ship-edit').hidden)closeShipping();
+  if(e.key==='Tab'&&!$('ship-edit').hidden){
+    var focusable=Array.prototype.slice.call($('ship-edit').querySelectorAll(
+      'button:not([disabled]),a[href],input:not([disabled]),select:not([disabled]),textarea:not([disabled])'))
+      .filter(function(el){return el.offsetParent!==null;});
+    if(focusable.length){
+      var first=focusable[0],last=focusable[focusable.length-1];
+      if(e.shiftKey&&document.activeElement===first){e.preventDefault();last.focus();}
+      else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus();}
+      else if(focusable.indexOf(document.activeElement)<0){e.preventDefault();first.focus();}
+    }
+  }
 });
 (async function(){
   drawShots();drawAttrs();
@@ -1669,7 +2438,7 @@ document.addEventListener('keydown',function(e){
    but never rebuild the table underneath an open editor. */
 function refreshOrdersIfVisible(){
   if(!document.hidden&&$('pane-orders').classList.contains('on')&&
-      $('order-edit').hidden&&$('photo-edit').hidden&&$('payment-edit').hidden)loadOrders();
+      $('order-edit').hidden&&$('photo-edit').hidden&&$('payment-edit').hidden&&$('ship-edit').hidden)loadOrders();
 }
 document.addEventListener('visibilitychange',refreshOrdersIfVisible);
 setInterval(refreshOrdersIfVisible,30000);
@@ -1881,6 +2650,13 @@ def build():
       <div class="of-field"><label for="e-movement">Movement</label><input id="e-movement" class="pin"></div>
       <div class="of-field"><label for="e-size">Size</label><input id="e-size" class="pin"></div>
     </div>
+    <div class="of-sep"></div>
+    <div class="of-legend">Outbound shipping</div>
+    <div class="shipping-link">
+      <div><b>Ready for shipping partner</b>
+        <span id="e-shipping-summary">Customer parcels are separate from the build-supplier stage.</span></div>
+      <button type="button" class="btn" id="e-open-shipping">Manage parcels &amp; costs</button>
+    </div>
     <div class="oedit-actions">
       <button class="btn" id="e-cancel">Cancel</button>
       <button class="btn primary" id="e-save">Save changes</button>
@@ -1966,6 +2742,86 @@ def build():
     <div class="oedit-actions">
       <button class="btn" id="p-cancel">Cancel</button>
       <button class="btn primary" id="p-save">Save payment</button>
+    </div>
+  </section>
+</div>
+
+<div id="ship-edit" class="omodal" hidden>
+  <div class="omask"></div>
+  <section class="odialog ship-dialog" role="dialog" aria-modal="true" aria-labelledby="ship-title">
+    <div class="oedit-head">
+      <div><h2 id="ship-title">Shipping &amp; costs</h2>
+        <p>Customer delivery is separate from the watch build and its supplier shipment.</p></div>
+      <span class="sp"></span>
+      <button class="oedit-close" id="ship-close" aria-label="Close">&times;</button>
+    </div>
+    <input type="hidden" id="ship-order-id">
+    <div id="ship-action-error" class="ship-error" role="alert" hidden></div>
+    <div id="ship-content"><div class="empty">Loading outbound shipping…</div></div>
+    <div id="ship-workspace" hidden>
+      <div class="ship-intro">
+        <div><b>Ready for shipping partner</b>
+          <p>Use this only after the watch is ready to leave. “Ready to pack” queues the parcel for the partner Sheet; it does not change the build-supplier stage.</p>
+          <div class="ship-sync" id="ship-sync">Checking Network 21 Sheet sync…</div></div>
+        <span class="sp"></span>
+        <span class="ship-state" id="ship-ready-state">No parcel</span>
+        <button type="button" class="btn sm" id="ship-ready-action">Create ready parcel</button>
+      </div>
+      <div class="ship-untracked" id="ship-untracked" hidden>
+        <b>Not tracked before shipping launch.</b> Historical numbers are intentionally blank. Tracking starts only when a new parcel or direct cost is added.
+      </div>
+      <div class="ship-metrics" id="ship-summary" hidden></div>
+
+      <section class="ship-section" id="ship-parcels-section">
+        <div class="ship-section-head"><h3>Customer parcels</h3><span class="o-sub" id="ship-parcel-count">0 parcels</span><span class="sp"></span>
+          <button type="button" class="btn sm" id="ship-new-parcel">+ New parcel</button></div>
+        <div id="ship-parcels"></div>
+        <div class="create-parcel" id="create-parcel" hidden>
+          <div class="parcel-head"><div><b>Create parcel</b>
+            <div class="linked-orders">Multiple parcels for one order are added manually. A parcel may link several orders only when they share the same delivery destination.</div></div><span class="sp"></span>
+            <button type="button" class="oedit-close" id="pc-close" aria-label="Close new parcel">&times;</button></div>
+          <div class="parcel-grid">
+            <div class="of-field"><label for="pc-orders">Linked orders (#number or id:123)</label>
+              <input id="pc-orders" class="pin" placeholder="#1042, #1043 or id:123">
+              <div class="attr-hint">All linked orders must have the same customer delivery destination. Mixed destinations will be rejected.</div></div>
+            <div class="of-field"><label for="pc-tag">Physical name tag</label><input id="pc-tag" class="pin" placeholder="Customer or parcel name tag"></div>
+            <div class="of-field"><label for="pc-status">Parcel status</label><select id="pc-status" class="pin"></select></div>
+            <div class="of-field"><label for="pc-route">Route</label><select id="pc-route" class="pin"></select></div>
+            <div class="of-field"><label for="pc-carrier">Carrier</label><input id="pc-carrier" class="pin" placeholder="Required for external pickup"></div>
+            <div class="of-field"><label for="pc-tracking">Tracking ID</label><input id="pc-tracking" class="pin"></div>
+            <div class="of-field span3"><label for="pc-note">Partner note</label><textarea id="pc-note" class="pin" placeholder="Packing or exception note"></textarea></div>
+            <div class="of-field span3"><label for="pc-label">Shipping-label PDF</label>
+              <div class="label-line"><button type="button" class="btn sm" id="pc-pick-label">Choose PDF</button><span class="label-name" id="pc-label-name">No PDF selected</span>
+                <input id="pc-label" type="file" accept="application/pdf,.pdf"></div>
+              <div class="attr-hint" id="pc-label-hint">Optional for Network 21 surface. External carrier pickup requires its label PDF before Ready to pack.</div></div>
+          </div>
+          <div class="parcel-costs" id="pc-private" hidden>
+            <div class="of-legend">Shipping costs</div>
+            <div class="parcel-grid">
+              <div class="of-field"><label for="pc-partner-cost">Network 21 packing / surface cost</label><div class="price-wrap"><span>&#8377;</span><input id="pc-partner-cost" class="pin" type="number" min="0" step="0.01"></div></div>
+              <div class="of-field"><label for="pc-partner-paid">Network 21 amount paid</label><div class="price-wrap"><span>&#8377;</span><input id="pc-partner-paid" class="pin" type="number" min="0" step="0.01"></div><div class="paidline"><label><input id="pc-partner-full" type="checkbox"> Paid in full</label></div></div>
+              <div class="of-field"><label for="pc-carrier-cost">External carrier / label cost</label><div class="price-wrap"><span>&#8377;</span><input id="pc-carrier-cost" class="pin" type="number" min="0" step="0.01"></div></div>
+              <div class="of-field"><label for="pc-carrier-paid">Carrier amount paid</label><div class="price-wrap"><span>&#8377;</span><input id="pc-carrier-paid" class="pin" type="number" min="0" step="0.01"></div><div class="paidline"><label><input id="pc-carrier-full" type="checkbox"> Paid in full</label></div></div>
+              <div class="of-field span3"><div class="o-sub">External pickup can include both Network 21 packaging and external carrier costs. Both count toward profit.</div></div>
+            </div>
+          </div>
+          <div class="parcel-actions"><button type="button" class="btn" id="pc-cancel">Cancel</button><button type="button" class="btn primary" id="pc-create" style="width:auto;margin:0;padding:10px 15px;font-size:13.5px">Create parcel</button></div>
+        </div>
+      </section>
+
+      <section class="ship-section" id="ship-costs-section" hidden>
+        <div class="ship-section-head"><h3>Additional direct costs</h3><span class="o-sub" id="costs-finalized-note">Estimated until complete</span><span class="sp"></span>
+          <button type="button" class="btn sm" id="finalize-costs">Mark costs complete</button></div>
+        <div id="ship-cost-list"></div>
+        <div class="cost-card">
+          <div class="of-field"><label for="new-cost-type">Cost type</label><select id="new-cost-type" class="pin"></select></div>
+          <div class="of-field"><label for="new-cost-desc">Description</label><input id="new-cost-desc" class="pin" placeholder="Optional detail"></div>
+          <div class="of-field"><label for="new-cost-incurred">Incurred</label><div class="price-wrap"><span>&#8377;</span><input id="new-cost-incurred" class="pin" type="number" min="0" step="0.01"></div></div>
+          <div class="of-field"><label for="new-cost-paid">Paid</label><div class="price-wrap"><span>&#8377;</span><input id="new-cost-paid" class="pin" type="number" min="0" step="0.01"></div></div>
+          <button type="button" class="btn sm" id="add-direct-cost">Add cost</button>
+        </div>
+      </section>
+      <div class="oedit-actions"><button type="button" class="btn" id="ship-done">Done</button></div>
     </div>
   </section>
 </div>

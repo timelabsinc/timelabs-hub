@@ -1,0 +1,11 @@
+[Unit]
+Description=Sync Labs OS Operations Master and Network 21 dispatch Sheet
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/ops-dashboard
+ExecStart=/usr/bin/python3 /root/ops-dashboard/network21_sync.py --sync
+TimeoutStartSec=4min
+UMask=0077

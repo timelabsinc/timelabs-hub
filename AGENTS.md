@@ -25,6 +25,10 @@
 - Order photos live under `data/order-photos/<order-id>/` and are served only through role-checked endpoints.
 - Every order from every channel is logged locally. New orders start with `supplier_visible=0`; a person must explicitly send an order to the supplier queue.
 - Never hide an in-progress, shipped, billed, or assigned supplier order automatically.
+- Customer outbound parcels are separate from supplier/inbound shipments. Never reuse `orders.tracking_code`, `shipments`, or the redacted build-supplier queue for customer delivery.
+- Network 21 works only in the private `Network 21 Dispatch` Google Sheet. Never grant the partner a Labs OS role. In that Sheet only status, tracking ID, Network 21 cost, and partner note round-trip; Labs OS owns every identity, address, route, label, and order-link field.
+- Do not backfill outbound cost/profit tracking. Pre-launch orders remain blank until staff adds a parcel or direct cost; new orders are enrolled automatically.
+- Shipping-label PDFs stay private under `data/order-photos/<order-id>/shipping-labels/` and are served through the Orders role check. The partner receives only the app-created Drive copy in its private folder.
 
 ## Verification
 

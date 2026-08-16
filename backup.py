@@ -22,8 +22,10 @@ an acknowledged supplier bill cannot be captured without its Ledger invoice.
 Stdlib only: runs on system python from a systemd timer.
 """
 import datetime
+import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import sqlite3
@@ -51,9 +53,80 @@ DATABASES = [HERMES_DB, SUPPLIERS_DB]
 EXTRAS = [
     os.path.join(BASE, ".env"),
     os.path.join(BASE, "access.json"),
+    os.path.join(BASE, ".operations-master-sheet.json"),
+    os.path.join(BASE, ".network21-sheet.json"),
     "/etc/oauth2-proxy/allowlist.txt",
     "/etc/nginx/conf.d/labs-access.conf",
 ]
+SHEET_STATE_FILES = {
+    ".operations-master-sheet.json": ("sheet_id",),
+    ".network21-sheet.json": ("sheet_id", "folder_id"),
+}
+LABEL_REL_RE = re.compile(
+    r"^[1-9]\d*/shipping-labels/[A-Za-z0-9][A-Za-z0-9._-]{0,159}\.pdf$")
+
+
+def validate_sheet_state(path, required_keys):
+    """Keep workbook identity recoverable without accepting loose secrets."""
+    try:
+        mode = os.stat(path).st_mode & 0o777
+        with open(path) as source:
+            value = json.load(source)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(
+            f"Sheet state {os.path.basename(path)} is unreadable: {exc}")
+    if mode != 0o600:
+        raise RuntimeError(
+            f"Sheet state {os.path.basename(path)} must have mode 0600")
+    if not isinstance(value, dict) or any(
+            not isinstance(value.get(key), str) or not value[key].strip()
+            for key in required_keys):
+        raise RuntimeError(
+            f"Sheet state {os.path.basename(path)} is missing workbook identity")
+    return value
+
+
+def validate_archived_shipping_labels(conn, members, tar):
+    """Prove every DB-owned label has the exact private file it references."""
+    tables = {
+        row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    if "outbound_parcels" not in tables:
+        return 0
+    columns = _table_columns(conn, "main", "outbound_parcels")
+    required = {
+        "id", "label_local_path", "label_size_bytes", "label_sha256",
+    }
+    if not required.issubset(columns):
+        raise RuntimeError("outbound label backup requires complete metadata")
+    checked = 0
+    for parcel_id, relative, size, expected_hash in conn.execute(
+            "SELECT id,label_local_path,label_size_bytes,label_sha256 "
+            "FROM outbound_parcels WHERE label_local_path IS NOT NULL "
+            "AND TRIM(label_local_path) != ''"):
+        relative = str(relative or "")
+        if not LABEL_REL_RE.fullmatch(relative):
+            raise RuntimeError(
+                f"outbound parcel {parcel_id} has an unsafe label path")
+        name = "order-photos/" + relative
+        member = members.get(name)
+        if not member or not member.isfile():
+            raise RuntimeError(
+                f"archive is missing outbound parcel {parcel_id} shipping label")
+        if int(size or 0) != int(member.size or 0):
+            raise RuntimeError(
+                f"archived outbound parcel {parcel_id} label size changed")
+        source = tar.extractfile(member)
+        data = source.read() if source is not None else b""
+        if (not data.startswith(b"%PDF-")
+                or not re.fullmatch(r"[0-9a-fA-F]{64}", str(expected_hash or ""))
+                or hashlib.sha256(data).hexdigest().lower()
+                != str(expected_hash).lower()):
+            raise RuntimeError(
+                f"archived outbound parcel {parcel_id} label failed verification")
+        checked += 1
+    return checked
 
 
 # --------------------------------------------------------------- offsite copy
@@ -516,6 +589,21 @@ def verify_archive(archive, required):
         missing = sorted(set(required) - set(members))
         if missing:
             raise RuntimeError("archive is missing: " + ", ".join(missing[:8]))
+        for name, required_keys in SHEET_STATE_FILES.items():
+            member = members.get(name)
+            if not member or not member.isfile() or (member.mode & 0o777) != 0o600:
+                raise RuntimeError(
+                    f"archived Sheet state {name} is missing or not mode 0600")
+            source = tar.extractfile(member)
+            try:
+                value = json.loads(source.read()) if source is not None else None
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                value = None
+            if not isinstance(value, dict) or any(
+                    not isinstance(value.get(key), str) or not value[key].strip()
+                    for key in required_keys):
+                raise RuntimeError(
+                    f"archived Sheet state {name} has no workbook identity")
         with tempfile.TemporaryDirectory() as checkdir:
             extracted = {}
             for name in (os.path.basename(p) for p in DATABASES):
@@ -550,6 +638,8 @@ def verify_archive(archive, required):
                                     raise RuntimeError(
                                         f"archive is missing order {oid} photo "
                                         f"{os.path.basename(str(photo))}")
+                        validate_archived_shipping_labels(
+                            con, members, tar)
                 finally:
                     con.close()
                 if result != "ok":
@@ -585,6 +675,8 @@ def main():
                 if not os.path.isfile(extra):
                     raise RuntimeError(f"required configuration is missing: {extra}")
                 name = os.path.basename(extra)
+                if name in SHEET_STATE_FILES:
+                    validate_sheet_state(extra, SHEET_STATE_FILES[name])
                 shutil.copy2(extra, os.path.join(tmp, name))
                 required.append(name)
             photo_dst = os.path.join(tmp, "order-photos")

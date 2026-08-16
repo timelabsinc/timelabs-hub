@@ -15,6 +15,7 @@ returns and order edits are reconciled instead of being frozen at checkout.
 """
 import argparse
 import datetime
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import fcntl
 import hashlib
 import json
@@ -70,6 +71,7 @@ query($n: Int!, $after: String, $q: String) {
       id name createdAt updatedAt cancelledAt displayFinancialStatus email phone test
       currentTotalPriceSet { shopMoney { amount } }
       netPaymentSet { shopMoney { amount } }
+      totalOutstandingSet { shopMoney { amount } }
       customer { displayName phone email }
       shippingAddress { name address1 address2 city province zip phone }
       lineItems(first: 100) {
@@ -174,11 +176,44 @@ def _complete_line_items(order):
 
 
 def _order_amount(order):
-    """Net order value: current total normally, actual net payment after refunds."""
+    """Effective sale value after refunds, without hiding an unpaid balance.
+
+    ``netPaymentSet`` is cash retained, not the order's full revenue basis. A
+    partially-paid order can be partially refunded and still have a positive
+    outstanding balance; retained cash plus that balance is the remaining sale
+    value. A fully refunded order naturally resolves to zero.
+    """
     status = str(order.get("displayFinancialStatus") or "").strip().lower()
     if status in ("partially_refunded", "refunded"):
-        return _money(order, "netPaymentSet")
+        return (_money(order, "netPaymentSet")
+                + _money(order, "totalOutstandingSet"))
     return _money(order, "currentTotalPriceSet")
+
+
+def _collected_paise(order):
+    """Exact net cash Shopify reports, or ``None`` when it is unavailable.
+
+    Shopify money arrives as a decimal string.  Converting through ``float``
+    can lose a paise at a binary rounding boundary, while treating a missing
+    value as zero would turn an unknown historical collection into a claimed
+    exact value.  Keep both distinctions here at the ingestion boundary.
+    """
+    try:
+        raw = (order.get("netPaymentSet") or {}).get(
+            "shopMoney", {}).get("amount")
+    except AttributeError:
+        return None
+    if raw is None or not str(raw).strip():
+        return None
+    try:
+        amount = Decimal(str(raw).strip())
+    except (InvalidOperation, ValueError):
+        return None
+    if not amount.is_finite():
+        return None
+    amount = max(Decimal("0"), amount)
+    return int((amount * Decimal("100")).quantize(
+        Decimal("1"), rounding=ROUND_HALF_UP))
 
 
 def _summary(lines):
@@ -246,6 +281,8 @@ def _ensure_sync_schema(conn):
             ("shopify_build_override", "INTEGER DEFAULT 0"),
             ("photo_override", "INTEGER DEFAULT 0"),
             ("sale_total_paise", "INTEGER"),
+            ("shopify_collected_paise", "INTEGER"),
+            ("shopify_cancelled_at", "TEXT"),
             ("local_hidden", "INTEGER DEFAULT 0")):
         if name not in columns:
             conn.execute(f"ALTER TABLE orders ADD COLUMN {name} {declaration}")
@@ -589,6 +626,8 @@ def _sync_locked(actor):
             contact, contact_fingerprint = _contact_values(o)
             product, current_qty = _summary(lines)
             amount = _order_amount(o)
+            collected_paise = _collected_paise(o)
+            cancelled_at = str(o.get("cancelledAt") or "").strip() or None
             fin_status = (o.get("displayFinancialStatus") or "").lower()
             outcome = "unchanged"
             conflict_order_no = None
@@ -606,15 +645,19 @@ def _sync_locked(actor):
                         "INSERT INTO orders (received_at, customer_name, customer_phone, "
                         "customer_email, address, pincode, city, state, source, product, "
                         "price_inr, quantity, status, order_no, shopify_order_id, "
-                        "shopify_name, financial_status, supplier_visible, "
+                        "shopify_name, financial_status, shopify_collected_paise, "
+                        "shopify_cancelled_at, "
+                        "supplier_visible, "
                         "shopify_contact_fingerprint, shopify_contact_override) "
-                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,0)",
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,0)",
                         ((o.get("createdAt") or "")[:19].replace("T", " "),
                          contact["customer_name"], contact["customer_phone"],
                          contact["customer_email"], contact["address"],
                          contact["pincode"], contact["city"], contact["state"],
                          "website", product, amount / parent_qty, parent_qty, status,
                          order_no, o["id"], o.get("name") or "", fin_status,
+                         collected_paise,
+                         cancelled_at,
                          contact_fingerprint))
                     oid = cur.lastrowid
                     _replace_items(conn, oid, lines)
@@ -623,6 +666,13 @@ def _sync_locked(actor):
                     import order_stages
                     oid = existing["id"]
                     order_no = existing["order_no"] or oid
+                    # A missing/malformed money node is not evidence that a
+                    # previously known payment became unknown. Zero arrives
+                    # explicitly as "0.00", so preserve the stored exact value
+                    # only for the exceptional unavailable case.
+                    next_collected_paise = (
+                        collected_paise if collected_paise is not None
+                        else existing["shopify_collected_paise"])
                     existing_dict = dict(existing)
                     old_customer_key = (
                         customers_mod.key_for(
@@ -716,6 +766,10 @@ def _sync_locked(actor):
                         })
                     changed = (
                         str(existing["financial_status"] or "") != fin_status
+                        or existing["shopify_collected_paise"]
+                        != next_collected_paise
+                        or str(existing["shopify_cancelled_at"] or "")
+                        != str(cancelled_at or "")
                         or not _same_number(existing["price_inr"], unit_price)
                         or existing["shopify_name"] != (o.get("name") or "")
                         or existing["status"] != next_status
@@ -734,14 +788,17 @@ def _sync_locked(actor):
                     )
                     if changed:
                         conn.execute(
-                            "UPDATE orders SET financial_status=?, price_inr=?, "
+                            "UPDATE orders SET financial_status=?, "
+                            "shopify_collected_paise=?, shopify_cancelled_at=?, "
+                            "price_inr=?, "
                             "shopify_name=?, status=?, product=?, quantity=?, "
                             "customer_name=?, customer_phone=?, customer_email=?, "
                             "address=?, pincode=?, city=?, state=?, "
                             "shopify_contact_fingerprint=?, "
                             "shopify_contact_override=?, "
                             "shopify_conflict_fingerprint=? WHERE id=?",
-                            (fin_status, unit_price, o.get("name") or "", next_status,
+                            (fin_status, next_collected_paise, cancelled_at, unit_price,
+                             o.get("name") or "", next_status,
                              parent_product, parent_qty,
                              effective_contact["customer_name"],
                              effective_contact["customer_phone"],

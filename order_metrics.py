@@ -1,6 +1,7 @@
 """Canonical SQL helpers for sales metrics.
 
-Operational orders remain visible elsewhere, but a sale excludes cancelled,
+Operational orders remain visible elsewhere, but a sale excludes cancelled
+(including a Shopify cancellation whose committed build stage is preserved),
 refunded/voided, stock builds, and locally-hidden records (the "delete" a
 staff member applied to a website/messaging order that can't be truly
 removed without risking a Shopify resync resurrecting it — see
@@ -17,6 +18,7 @@ CLI prevents those three surfaces from reporting different revenue.
 
 SALE_ORDER_PREDICATE = (
     "status != 'cancelled' "
+    "AND NULLIF(TRIM(COALESCE(shopify_cancelled_at,'')),'') IS NULL "
     "AND (financial_status IS NULL OR LOWER(financial_status) "
     "NOT IN ('refunded','voided')) "
     "AND COALESCE(is_stock,0)=0 "
@@ -25,6 +27,7 @@ SALE_ORDER_PREDICATE = (
 
 SALE_ORDER_PREDICATE_O = (
     "o.status != 'cancelled' "
+    "AND NULLIF(TRIM(COALESCE(o.shopify_cancelled_at,'')),'') IS NULL "
     "AND (o.financial_status IS NULL OR LOWER(o.financial_status) "
     "NOT IN ('refunded','voided')) "
     "AND COALESCE(o.is_stock,0)=0 "
