@@ -5,8 +5,9 @@ The existing ``Labs OS — Orders`` workbook has non-admin collaborators and is
 therefore intentionally left as the legacy Orders/Customers mirror.  This
 module owns two *new*, app-created files:
 
-* ``Labs OS — Operations Master`` — admin-only, DB-authoritative finance and
-  fulfilment tabs, containing only orders explicitly opted into cost tracking.
+* ``Labs OS — Operations Master`` — admin-only and DB-authoritative.  Every
+  visible legacy order appears as a labelled historical preview, while finance
+  and fulfilment fields become authoritative only after explicit cost tracking.
 * ``Network 21 Dispatch`` — a deliberately small partner workbook.  Only four
   columns round-trip; every identity/order/label field remains LabsOS-owned.
 
@@ -93,7 +94,8 @@ PARTNER_COLUMNS = {
 ORDERS_MASTER_HEADERS = [
     "Order #", "Logged", "Status", "Source", "Customer", "Phone", "Email",
     "Full Address", "Pincode", "Product", "Qty", "Order Value (INR)",
-    "Collected (INR)", "Due (INR)", "Customer Payment Completeness",
+    "Order Value Basis", "Collected (INR)", "Due (INR)",
+    "Customer Payment Completeness",
     "Supplier Cost Raw Total",
     "Supplier Cost Currency", "FX Basis", "Supplier Incurred (INR)",
     "Supplier COGS Paid Allocation (INR)",
@@ -131,10 +133,15 @@ SHIPPING_CONTROL_HEADERS = [
     "Outbound Cost Total (INR)", "Partner Note", "Ready At", "Updated At",
 ]
 OPERATIONS_CUSTOMERS_HEADERS = [
-    "Customer", "Tracked Orders", "Order #s", "Order Value (INR)",
-    "Collected (INR)", "Due (INR)", "Phone", "Email", "Full Address",
-    "Pincode", "First Tracked Order", "Last Tracked Order", "Data Completeness",
+    "Customer", "Orders Shown", "Order #s", "Tracked Order Value (INR)",
+    "Tracked Collected (INR)", "Tracked Due (INR)", "Phone", "Email",
+    "Full Address", "Pincode", "First Order Shown", "Last Order Shown",
+    "Data Completeness",
 ]
+
+HISTORICAL_PREVIEW_REASON = (
+    "Historical order — payments, supplier spend, shipping costs and profit "
+    "intentionally not backfilled")
 
 
 def _utc_now():
@@ -610,16 +617,17 @@ def _parcel_context(conn, ready_only=False):
 
 
 def _order_summaries(conn):
-    """Join presentation fields onto the backend's canonical profit summaries.
+    """Join visible order context onto canonical tracked profit summaries.
 
     ``outbound_fulfillment.state`` is the single accounting engine: its FX,
     refund basis, exact paise allocation, supplier-payment proration and final
-    profit therefore match the LabsOS API byte-for-byte.
+    profit therefore match the LabsOS API byte-for-byte.  Orders that predate
+    outbound tracking are included only as an identity/item/value preview; no
+    payment, supplier-spend, shipping-cost or profit fact is inferred for them.
     """
     _require_schema(conn)
     orders = [dict(row) for row in conn.execute(
-        "SELECT * FROM orders WHERE outbound_tracking_started_at IS NOT NULL "
-        "AND COALESCE(local_hidden,0)=0 ORDER BY id")]
+        "SELECT * FROM orders WHERE COALESCE(local_hidden,0)=0 ORDER BY id")]
     if not orders:
         return [], _parcel_context(conn)[0]
     ids = [order["id"] for order in orders]
@@ -640,6 +648,55 @@ def _order_summaries(conn):
     summaries = []
     for order in orders:
         order_id = order["id"]
+        tracked = order_id in canonical
+        if not tracked:
+            qty = max(1, int(order.get("quantity") or 1))
+            sale = order.get("sale_total_paise")
+            order_value_basis = (
+                "Existing recorded order total" if sale is not None else
+                ("Legacy price × qty" if order.get("price_inr") is not None
+                 else "Missing in Labs OS — Orders"))
+            if sale is None and order.get("price_inr") is not None:
+                unit_paise, problem = outbound_fulfillment.money_to_paise(
+                    order.get("price_inr"), "INR", {})
+                sale = None if problem else int(unit_paise or 0) * qty
+            summaries.append({
+                "tracked": False,
+                "order": order,
+                "items": items.get(order_id, []),
+                "direct": [],
+                "parcels": [],
+                "sale": sale,
+                "order_value_basis": order_value_basis,
+                "collected": None,
+                "due": None,
+                "collection_known": False,
+                "collection_source": "historical_preview",
+                "supplier": {
+                    "raw": None,
+                    "currency": "",
+                    "fx_basis": "Historical preview — supplier spend not backfilled",
+                    "incurred_paise": None,
+                    "paid_paise": None,
+                    "payment_method": "historical_preview",
+                    "payment_ratio": None,
+                    "bill": None,
+                },
+                "direct_incurred": None,
+                "direct_paid": None,
+                "partner_alloc": None,
+                "carrier_alloc": None,
+                "outbound": None,
+                "profit": None,
+                "final_profit": None,
+                "tracking_started_at": None,
+                "costs_finalized_at": None,
+                "profit_state": "Historical preview",
+                "reasons": [HISTORICAL_PREVIEW_REASON],
+                "allocation_note": (
+                    "Previewed from Labs OS — Orders; not enrolled in live cost tracking"),
+            })
+            continue
         official = canonical[order_id]
         direct_rows = official["direct_costs"]
         raw = (None if order.get("supplier_cost") is None else
@@ -684,8 +741,10 @@ def _order_summaries(conn):
         state = ("Incomplete" if profit is None else
                  ("Final" if official["final_profit_paise"] is not None else "Estimated"))
         summaries.append({
+            "tracked": True,
             "order": order, "items": items.get(order_id, []), "direct": direct_rows,
             "parcels": linked, "sale": official["revenue_paise"],
+            "order_value_basis": "Canonical tracked revenue",
             "collected": official["collected_paise"], "due": official["due_paise"],
             "collection_known": official["collection_known"],
             "collection_source": official["collection_source"],
@@ -729,11 +788,14 @@ def _operation_rows(conn):
             "Product": order.get("product") or "",
             "Qty": max(1, int(order.get("quantity") or 1)),
             "Order Value (INR)": _money_rupees(summary["sale"]),
+            "Order Value Basis": summary["order_value_basis"],
             "Collected (INR)": _money_rupees(summary["collected"]),
             "Due (INR)": _money_rupees(summary["due"]),
             "Customer Payment Completeness": (
-                "Complete" if summary["collection_known"] else
-                "Unknown — exact Shopify net payment not backfilled"),
+                "Historical preview — payment not backfilled"
+                if not summary["tracked"] else
+                ("Complete" if summary["collection_known"] else
+                 "Unknown — exact Shopify net payment not backfilled")),
             "Supplier Cost Raw Total": supplier["raw"],
             "Supplier Cost Currency": supplier["currency"],
             "FX Basis": supplier["fx_basis"],
@@ -777,6 +839,8 @@ def _operation_rows(conn):
                 "Line Total (INR)": item.get("line_total"),
                 "Parcel Codes": parcel_codes, "Name Tags": name_tags,
             }))
+        if not summary["tracked"]:
+            continue
         direct_parts = []
         for direct in summary["direct"]:
             excluded = (
@@ -816,12 +880,17 @@ def _operation_rows(conn):
             "Profit Completeness": "; ".join(summary["reasons"]) or "Complete",
         }))
     # One separate row per bill linked to at least one tracked order.  Keeping
-    # bill cash on its own typed row prevents double-counting it as order COGS,
-    # while exposing shipping and other invoice-level amounts that do not live
-    # in orders.supplier_cost.
-    tracked_ids = set(by_order_no)
+    # bill cash on its own typed row prevents double-counting it as order COGS.
+    # Monetary bill totals are exposed only when every recorded bill line is in
+    # tracked scope; mixed or unverifiable bills retain identity/counts but keep
+    # cash blank so historical spend is not silently pulled into the preview.
+    tracked_ids = {
+        summary["order"]["id"] for summary in summaries if summary["tracked"]
+    }
     bill_orders = defaultdict(list)
     for summary in summaries:
+        if not summary["tracked"]:
+            continue
         bill_id = summary["order"].get("bill_id")
         if bill_id:
             bill_orders[int(bill_id)].append(summary["order"]["id"])
@@ -838,6 +907,14 @@ def _operation_rows(conn):
                     "SELECT bill_id,amount,currency FROM supplier_payments "
                     f"WHERE bill_id IN ({marks}) ORDER BY id", tuple(bill_ids)):
                 payments[int(row["bill_id"])].append(dict(row))
+        order_ref_counts = defaultdict(lambda: [0, 0])
+        for row in conn.execute(
+                "SELECT id,bill_id FROM orders "
+                f"WHERE bill_id IN ({marks})", tuple(bill_ids)):
+            counts = order_ref_counts[int(row["bill_id"])]
+            counts[1] += 1
+            if row["id"] in tracked_ids:
+                counts[0] += 1
         line_counts = defaultdict(lambda: [0, 0])
         if {"bill_id", "order_id"}.issubset(_columns(conn, "supplier_bill_items")):
             for row in conn.execute(
@@ -868,26 +945,45 @@ def _operation_rows(conn):
             if str(bill.get("status") or "") != "acknowledged":
                 problems.append("Draft bill — not used for order paid allocation")
             tracked_lines, total_lines = line_counts[bill_id]
+            tracked_refs, total_refs = order_ref_counts[bill_id]
             linked_count = len(set(bill_orders[bill_id]))
+            fully_tracked_scope = bool(
+                total_lines and tracked_lines == total_lines
+                and total_refs and tracked_refs == total_refs)
             line_scope = (f"{tracked_lines} / {total_lines}" if total_lines else
                           f"{linked_count} tracked order(s); line table unavailable")
+            if not fully_tracked_scope:
+                problems.append(
+                    "Bill cash hidden — not every bill line is confirmed in live "
+                    "cost tracking")
             supplier_rows.append(google_api.row_for(SUPPLIER_SPEND_HEADERS, {
-                "Record Type": "Tracked bill total",
+                "Record Type": (
+                    "Tracked bill total" if fully_tracked_scope else
+                    "Mixed / unverified bill (values hidden)"),
                 "Bill #": bill.get("bill_no") or str(bill_id),
                 "Bill Status": bill.get("status") or "",
-                "Bill Total Raw": bill.get("total"),
-                "Bill Shipping Raw": bill.get("shipping_cost"),
+                "Bill Total Raw": (bill.get("total")
+                                   if fully_tracked_scope else None),
+                "Bill Shipping Raw": (bill.get("shipping_cost")
+                                      if fully_tracked_scope else None),
                 "Bill Currency": currency,
-                "Bill Total (INR)": _money_rupees(total_paise),
-                "Bill Payments (INR)": (_money_rupees(payment_paise)
-                                         if payment_known else None),
-                "Bill Balance (INR)": _money_rupees(balance_paise),
+                "Bill Total (INR)": (_money_rupees(total_paise)
+                                     if fully_tracked_scope else None),
+                "Bill Payments (INR)": (
+                    _money_rupees(payment_paise)
+                    if fully_tracked_scope and payment_known else None),
+                "Bill Balance (INR)": (
+                    _money_rupees(balance_paise)
+                    if fully_tracked_scope else None),
                 "Bill Payment Completeness": "; ".join(dict.fromkeys(problems))
                                              or "Complete",
                 "Tracked / Total Bill Lines": line_scope,
                 "Bill Scope": (
-                    f"Full bill linked to {linked_count} tracked order(s); includes "
-                    "shipping and bill-level charges. Do not add this row to Order COGS."),
+                    (f"Full bill linked to {linked_count} tracked order(s); includes "
+                     "shipping and bill-level charges. Do not add this row to Order COGS.")
+                    if fully_tracked_scope else
+                    "Mixed historical/tracked or unverified bill; monetary totals "
+                    "withheld from Operations Master."),
             }))
     parcel_rows = []
     _, _, orders_by_parcel = _parcel_context(conn)
@@ -928,7 +1024,8 @@ def _operation_rows(conn):
         if (int(order.get("is_stock") or 0)
                 or not any(str(order.get(key) or "").strip() for key in (
                     "customer_phone", "customer_email", "customer_name"))):
-            # Stock builds remain in Orders/Supplier Spend, but are not people.
+            # Tracked stock builds may appear in Supplier Spend, but stock is
+            # never a customer person/group.
             # Do not collapse anonymous stock into one phantom customer through
             # customers.key_for('', '', '').
             continue
@@ -938,16 +1035,23 @@ def _operation_rows(conn):
         group = customer_groups.setdefault(key, {
             "orders": [], "value": 0, "collected": 0, "due": 0,
             "value_known": True, "collected_known": True, "due_known": True,
+            "tracked": 0, "historical": 0,
             "first": None, "last": None, "latest": order,
         })
         group["orders"].append(str(order.get("order_no") or order["id"]))
-        group["value"] += int(summary["sale"] or 0)
-        group["collected"] += int(summary["collected"] or 0)
-        group["due"] += int(summary["due"] or 0)
-        group["value_known"] = group["value_known"] and summary["sale"] is not None
-        group["collected_known"] = (
-            group["collected_known"] and summary["collection_known"])
-        group["due_known"] = group["due_known"] and summary["due"] is not None
+        if not summary["tracked"]:
+            group["historical"] += 1
+        else:
+            group["tracked"] += 1
+            group["value"] += int(summary["sale"] or 0)
+            group["collected"] += int(summary["collected"] or 0)
+            group["due"] += int(summary["due"] or 0)
+            group["value_known"] = (
+                group["value_known"] and summary["sale"] is not None)
+            group["collected_known"] = (
+                group["collected_known"] and summary["collection_known"])
+            group["due_known"] = (
+                group["due_known"] and summary["due"] is not None)
         logged = order.get("received_at") or ""
         group["first"] = min(x for x in (group["first"], logged) if x) if (group["first"] or logged) else ""
         group["last"] = max(group["last"] or "", logged)
@@ -957,28 +1061,45 @@ def _operation_rows(conn):
     for group in customer_groups.values():
         latest = group["latest"]
         completeness = []
-        if not group["value_known"]:
-            completeness.append("one or more order values is missing")
-        if not group["collected_known"]:
+        if group["historical"]:
             completeness.append(
-                "one or more exact Shopify net payments was not backfilled")
-        if not group["due_known"]:
-            completeness.append("one or more balances due is unknown")
+                f"{group['historical']} historical order(s) shown from Labs OS — "
+                "Orders; payments, costs and profit not backfilled")
+        if not group["tracked"]:
+            completeness.append(
+                "tracked financial columns blank — no orders enrolled in live "
+                "cost tracking")
+        else:
+            if group["historical"]:
+                completeness.append(
+                    f"tracked financial columns cover {group['tracked']} tracked "
+                    "order(s) only")
+            if not group["value_known"]:
+                completeness.append("one or more tracked order values is missing")
+            if not group["collected_known"]:
+                completeness.append(
+                    "one or more exact tracked customer collections is unknown")
+            if not group["due_known"]:
+                completeness.append(
+                    "one or more tracked customer balances due is unknown")
         customer_rows.append(google_api.row_for(OPERATIONS_CUSTOMERS_HEADERS, {
             "Customer": latest.get("customer_name") or "",
-            "Tracked Orders": len(group["orders"]), "Order #s": ", ".join(group["orders"]),
-            "Order Value (INR)": (_money_rupees(group["value"])
-                                    if group["value_known"] else None),
-            "Collected (INR)": (_money_rupees(group["collected"])
-                                if group["collected_known"] else None),
-            "Due (INR)": (_money_rupees(group["due"])
-                            if group["due_known"] else None),
+            "Orders Shown": len(group["orders"]), "Order #s": ", ".join(group["orders"]),
+            "Tracked Order Value (INR)": (
+                _money_rupees(group["value"])
+                if group["tracked"] and group["value_known"] else None),
+            "Tracked Collected (INR)": (
+                _money_rupees(group["collected"])
+                if group["tracked"] and group["collected_known"] else None),
+            "Tracked Due (INR)": (
+                _money_rupees(group["due"])
+                if group["tracked"] and group["due_known"] else None),
             "Phone": str(latest.get("customer_phone") or ""),
             "Email": latest.get("customer_email") or "",
             "Full Address": outbound_fulfillment.full_address(latest),
             "Pincode": str(latest.get("pincode") or ""),
-            "First Tracked Order": (group["first"] or "")[:16],
-            "Last Tracked Order": (group["last"] or "")[:16],
+            "First Order Shown": (group["first"] or "")[:16],
+            "Last Order Shown": (group["last"] or "")[:16],
             "Data Completeness": "; ".join(completeness) or "Complete",
         }))
     return {
@@ -1043,7 +1164,7 @@ def _replace_managed_tab(access, sid, title, headers, rows, currency_headers=())
 
 
 def sync_operations_master(access, db_path=DB):
-    """Rebuild the private, DB-authoritative workbook from tracked orders."""
+    """Rebuild the private workbook from visible orders and tracked finance."""
     conn = _connect(db_path)
     try:
         tabs = _operation_rows(conn)
@@ -1055,7 +1176,8 @@ def sync_operations_master(access, db_path=DB):
         "Order Items": ("Unit Price (INR)", "Line Total (INR)"),
         "Supplier Spend": tuple(h for h in SUPPLIER_SPEND_HEADERS if "(INR)" in h),
         "Shipping Control": tuple(h for h in SHIPPING_CONTROL_HEADERS if "(INR)" in h),
-        "Customers": ("Order Value (INR)", "Collected (INR)", "Due (INR)"),
+        "Customers": tuple(
+            h for h in OPERATIONS_CUSTOMERS_HEADERS if "(INR)" in h),
     }
     with google_api.sheet_mutation_lock():
         for title, (headers, rows) in tabs.items():

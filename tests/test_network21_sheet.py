@@ -425,6 +425,183 @@ class PartnerImportTests(unittest.TestCase):
 
 
 class CanonicalFinanceTests(unittest.TestCase):
+    def test_historical_visible_order_is_previewed_without_finance_backfill(self):
+        conn = database()
+        try:
+            oid = insert_order(conn, number=72, supplier_cost=1606)
+            bill = conn.execute(
+                "INSERT INTO supplier_bills "
+                "(bill_no,status,currency,subtotal,shipping_cost,total) "
+                "VALUES ('TLB-HISTORY','acknowledged','INR',1606,203,1809)"
+            ).lastrowid
+            conn.execute(
+                "UPDATE orders SET bill_id=?,outbound_tracking_started_at=NULL "
+                "WHERE id=?", (bill, oid))
+            conn.commit()
+
+            tabs = network21_sheet._operation_rows(conn)
+            order_headers, order_rows = tabs["Orders Master"]
+            order = dict(zip(order_headers, order_rows[0]))
+            customer_headers, customer_rows = tabs["Customers"]
+            customer = dict(zip(customer_headers, customer_rows[0]))
+
+            self.assertEqual(len(order_rows), 1)
+            self.assertEqual(len(tabs["Order Items"][1]), 1)
+            self.assertEqual(tabs["Supplier Spend"][1], [])
+            self.assertEqual(tabs["Shipping Control"][1], [])
+            self.assertEqual(order["Order Value (INR)"], 10000)
+            self.assertEqual(order["Order Value Basis"], "Legacy price × qty")
+            self.assertIsNone(order["Collected (INR)"])
+            self.assertIsNone(order["Due (INR)"])
+            self.assertIsNone(order["Supplier Cost Raw Total"])
+            self.assertIsNone(order["Supplier Incurred (INR)"])
+            self.assertIsNone(order["Estimated Profit (INR)"])
+            self.assertEqual(order["Profit State"], "Historical preview")
+            self.assertIn("intentionally not backfilled", order["Profit Completeness"])
+            self.assertEqual(order["Cost Tracking Started"], "")
+            self.assertEqual(customer["Orders Shown"], 1)
+            self.assertIsNone(customer["Tracked Order Value (INR)"])
+            self.assertIsNone(customer["Tracked Collected (INR)"])
+            self.assertIsNone(customer["Tracked Due (INR)"])
+            self.assertIn("historical order", customer["Data Completeness"])
+            self.assertIn("no orders enrolled", customer["Data Completeness"])
+            self.assertIsNone(conn.execute(
+                "SELECT outbound_tracking_started_at FROM orders WHERE id=?",
+                (oid,)).fetchone()[0])
+        finally:
+            conn.close()
+
+    def test_locally_hidden_historical_order_stays_out_of_preview(self):
+        conn = database()
+        try:
+            oid = insert_order(conn)
+            conn.execute(
+                "UPDATE orders SET local_hidden=1,outbound_tracking_started_at=NULL "
+                "WHERE id=?", (oid,))
+            conn.commit()
+            tabs = network21_sheet._operation_rows(conn)
+            self.assertEqual(tabs["Orders Master"][1], [])
+            self.assertEqual(tabs["Order Items"][1], [])
+            self.assertEqual(tabs["Customers"][1], [])
+        finally:
+            conn.close()
+
+    def test_mixed_preview_keeps_spend_and_shipping_tracked_only(self):
+        conn = database()
+        try:
+            historical = insert_order(conn, number=72)
+            conn.execute(
+                "UPDATE orders SET outbound_tracking_started_at=NULL WHERE id=?",
+                (historical,))
+            tracked = insert_order(conn, number=73)
+            ready_parcel(conn, [tracked])
+            conn.commit()
+
+            tabs = network21_sheet._operation_rows(conn)
+            self.assertEqual(len(tabs["Orders Master"][1]), 2)
+            self.assertEqual(len(tabs["Order Items"][1]), 2)
+            supplier_headers, supplier_rows = tabs["Supplier Spend"]
+            supplier_orders = {
+                dict(zip(supplier_headers, row))["Order #"] for row in supplier_rows
+                if dict(zip(supplier_headers, row))["Record Type"] == "Order COGS"
+            }
+            self.assertEqual(supplier_orders, {"73"})
+            shipping_headers, shipping_rows = tabs["Shipping Control"]
+            self.assertEqual(len(shipping_rows), 1)
+            self.assertEqual(
+                dict(zip(shipping_headers, shipping_rows[0]))["Order #s"], "73")
+            customer_headers, customer_rows = tabs["Customers"]
+            customer = dict(zip(customer_headers, customer_rows[0]))
+            self.assertEqual(customer["Orders Shown"], 2)
+            self.assertEqual(customer["Tracked Order Value (INR)"], 10000)
+            self.assertEqual(customer["Tracked Collected (INR)"], 0)
+            self.assertEqual(customer["Tracked Due (INR)"], 10000)
+            self.assertIn(
+                "financial columns cover 1 tracked order",
+                customer["Data Completeness"])
+        finally:
+            conn.close()
+
+    def test_mixed_scope_bill_keeps_historical_cash_out_of_supplier_spend(self):
+        conn = database()
+        try:
+            tracked = insert_order(conn, number=73)
+            historical = insert_order(conn, number=72)
+            conn.execute(
+                "UPDATE orders SET outbound_tracking_started_at=NULL WHERE id=?",
+                (historical,))
+            bill = conn.execute(
+                "INSERT INTO supplier_bills "
+                "(bill_no,status,currency,subtotal,shipping_cost,total) "
+                "VALUES ('TLB-MIXED','acknowledged','INR',2000,100,2100)"
+            ).lastrowid
+            conn.execute(
+                "UPDATE orders SET bill_id=? WHERE id IN (?,?)",
+                (bill, tracked, historical))
+            conn.executemany(
+                "INSERT INTO supplier_bill_items "
+                "(bill_id,order_id,description,quantity,cost) VALUES (?,?,?,?,?)",
+                [(bill, tracked, "tracked", 1, 1000),
+                 (bill, historical, "historical", 1, 1000)])
+            conn.execute(
+                "INSERT INTO supplier_payments (bill_id,amount,currency) "
+                "VALUES (?,?,?)", (bill, 2100, "INR"))
+            conn.commit()
+
+            headers, rows = network21_sheet._operation_rows(conn)["Supplier Spend"]
+            bill_row = next(
+                dict(zip(headers, row)) for row in rows
+                if dict(zip(headers, row))["Bill #"] == "TLB-MIXED"
+                and dict(zip(headers, row))["Record Type"] != "Order COGS")
+            self.assertEqual(
+                bill_row["Record Type"],
+                "Mixed / unverified bill (values hidden)")
+            self.assertEqual(bill_row["Tracked / Total Bill Lines"], "1 / 2")
+            for field in (
+                    "Bill Total Raw", "Bill Shipping Raw", "Bill Total (INR)",
+                    "Bill Payments (INR)", "Bill Balance (INR)"):
+                self.assertIsNone(bill_row[field])
+            self.assertIn("withheld", bill_row["Bill Scope"])
+        finally:
+            conn.close()
+
+    def test_bill_reference_without_line_still_masks_historical_cash(self):
+        conn = database()
+        try:
+            tracked = insert_order(conn, number=73)
+            historical = insert_order(conn, number=72)
+            conn.execute(
+                "UPDATE orders SET outbound_tracking_started_at=NULL WHERE id=?",
+                (historical,))
+            bill = conn.execute(
+                "INSERT INTO supplier_bills "
+                "(bill_no,status,currency,subtotal,shipping_cost,total) "
+                "VALUES ('TLB-BROKEN','acknowledged','INR',1000,100,1100)"
+            ).lastrowid
+            conn.execute(
+                "UPDATE orders SET bill_id=? WHERE id IN (?,?)",
+                (bill, tracked, historical))
+            # Simulate an old/manual inconsistency: only the tracked order has a
+            # line even though both order rows point at the bill.
+            conn.execute(
+                "INSERT INTO supplier_bill_items "
+                "(bill_id,order_id,description,quantity,cost) VALUES (?,?,?,?,?)",
+                (bill, tracked, "tracked", 1, 1000))
+            conn.commit()
+
+            headers, rows = network21_sheet._operation_rows(conn)["Supplier Spend"]
+            bill_row = next(
+                dict(zip(headers, row)) for row in rows
+                if dict(zip(headers, row))["Bill #"] == "TLB-BROKEN"
+                and dict(zip(headers, row))["Record Type"] != "Order COGS")
+            self.assertEqual(
+                bill_row["Record Type"],
+                "Mixed / unverified bill (values hidden)")
+            self.assertIsNone(bill_row["Bill Total (INR)"])
+            self.assertIn("withheld", bill_row["Bill Scope"])
+        finally:
+            conn.close()
+
     def test_operations_summary_matches_backend_fx_profit_and_allocation(self):
         conn = database()
         try:
@@ -537,9 +714,9 @@ class CanonicalFinanceTests(unittest.TestCase):
             self.assertEqual(
                 order["Customer Payment Completeness"],
                 "Unknown — exact Shopify net payment not backfilled")
-            self.assertIsNone(customer["Collected (INR)"])
-            self.assertIsNone(customer["Due (INR)"])
-            self.assertIn("net payments", customer["Data Completeness"])
+            self.assertIsNone(customer["Tracked Collected (INR)"])
+            self.assertIsNone(customer["Tracked Due (INR)"])
+            self.assertIn("customer collections", customer["Data Completeness"])
             self.assertIn("balances due", customer["Data Completeness"])
         finally:
             conn.close()
