@@ -149,6 +149,12 @@ def ensure_schema(conn):
         version INTEGER NOT NULL,
         sent_at TEXT NOT NULL DEFAULT (datetime('now')),
         sent_by TEXT, lines_json TEXT NOT NULL, changes_json TEXT NOT NULL)""")
+    # Added after the first release; both are additive and nullable.
+    for table, column in (("china_lines", "auto_json"),
+                          ("china_suppliers", "defaults_json")):
+        have = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if column not in have:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_china_lines_order "
                  "ON china_lines(china_order_id, position, id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_china_lines_source "
@@ -202,6 +208,39 @@ def rename_supplier(conn, supplier_id, name):
     conn.execute("UPDATE china_suppliers SET name=? WHERE id=?", (name, supplier_id))
     conn.commit()
     return name
+
+
+def get_defaults(supplier):
+    """The usual buy, pre-picked on every new line. Never set means the
+    first-release default (parts, dial and hands in, movement out); an
+    explicitly emptied choice stays empty."""
+    import china_autofill
+    raw = supplier.get("defaults_json")
+    if raw is None:
+        return dict(china_autofill.FIRST_DEFAULTS)
+    saved = _json(raw, {})
+    return {k: saved[k] for k in china_autofill.DEFAULT_KEYS
+            if saved.get(k) in FIELD[k]["opts"]}
+
+
+def set_defaults(conn, supplier_id, patch):
+    import china_autofill
+    row = conn.execute("SELECT * FROM china_suppliers WHERE id=?",
+                       (supplier_id,)).fetchone()
+    current = get_defaults(dict(row))
+    for key in china_autofill.DEFAULT_KEYS:
+        if key in (patch or {}):
+            value = _text(patch[key], 60)
+            if value and value not in FIELD[key]["opts"]:
+                raise ChinaError(f"{LABEL[key]}: pick one of the choices.")
+            current[key] = value
+    current = {k: v for k, v in current.items() if v}
+    if current.get("kind") == "Complete watch":
+        current["dial"] = current["hands"] = current["movement"] = "Included"
+    conn.execute("UPDATE china_suppliers SET defaults_json=? WHERE id=?",
+                 (json.dumps(current), supplier_id))
+    conn.commit()
+    return current
 
 
 # -------------------------------------------------------------- spec rules
@@ -390,21 +429,28 @@ def _lines(conn, order_id):
     for row in conn.execute(
             "SELECT * FROM china_lines WHERE china_order_id=? "
             "ORDER BY position, id", (order_id,)):
-        line = dict(row)
-        line["spec"] = _json(line.pop("spec_json"), {})
-        line["photos"] = _json(line.pop("photos_json"), [])
-        out.append(line)
+        out.append(_parsed(row))
     return out
+
+
+def _parsed(row):
+    line = dict(row)
+    line["spec"] = _json(line.pop("spec_json"), {})
+    line["photos"] = _json(line.pop("photos_json"), [])
+    auto = _json(line.pop("auto_json", None), {})
+    marks = auto.get("src") if isinstance(auto.get("src"), dict) else {}
+    # A mark only means something while its field still holds a value.
+    auto["src"] = {k: str(v) for k, v in marks.items()
+                   if k in FIELD and line["spec"].get(k)}
+    line["auto"] = auto
+    return line
 
 
 def _line(conn, line_id):
     row = conn.execute("SELECT * FROM china_lines WHERE id=?", (line_id,)).fetchone()
     if not row:
         raise ChinaError("No such line.", 404)
-    line = dict(row)
-    line["spec"] = _json(line.pop("spec_json"), {})
-    line["photos"] = _json(line.pop("photos_json"), [])
-    return line
+    return _parsed(row)
 
 
 def _json(raw, default):
@@ -495,11 +541,16 @@ def add_order_line(conn, order_id, source_id):
     qty = src.get("quantity") or 1
     position = conn.execute("SELECT COALESCE(MAX(position), 0) + 1 FROM china_lines "
                             "WHERE china_order_id=?", (order_id,)).fetchone()[0]
+    import china_autofill
+    title = _text(src.get("product"), 200)
+    spec, marks, same_as = china_autofill.first_fill(conn, title, src,
+                                                     _order_defaults(conn, order))
+    auto = {"src": marks, "state": "queued", "at": _now(), "same_as": same_as}
     cur = conn.execute(
         "INSERT INTO china_lines (china_order_id, position, order_id, ref, title, "
-        "spec_json, qty) VALUES (?,?,?,?,?,?,?)",
-        (order_id, position, source_id, label, _text(src.get("product"), 200),
-         json.dumps(_prefill(src)), max(1, min(MAX_QTY, int(qty)))))
+        "spec_json, qty, auto_json) VALUES (?,?,?,?,?,?,?,?)",
+        (order_id, position, source_id, label, title, json.dumps(spec),
+         max(1, min(MAX_QTY, int(qty))), json.dumps(auto)))
     line_id = cur.lastrowid
     names = []
     src_dir = os.path.join(ORDER_PHOTOS, str(int(source_id)))
@@ -525,16 +576,47 @@ def add_stock_line(conn, order_id, title):
         raise ChinaError("Give the line a name, for example the model.")
     position = conn.execute("SELECT COALESCE(MAX(position), 0) + 1 FROM china_lines "
                             "WHERE china_order_id=?", (order_id,)).fetchone()[0]
-    cur = conn.execute("INSERT INTO china_lines (china_order_id, position, ref, title) "
-                       "VALUES (?,?,?,?)", (order_id, position, "Stock", title))
+    import china_autofill
+    spec, marks, same_as = china_autofill.first_fill(conn, title, None,
+                                                     _order_defaults(conn, order))
+    auto = {"src": marks, "state": "queued", "at": _now(), "same_as": same_as}
+    cur = conn.execute(
+        "INSERT INTO china_lines (china_order_id, position, ref, title, spec_json, "
+        "auto_json) VALUES (?,?,?,?,?,?)",
+        (order_id, position, "Stock", title, json.dumps(spec), json.dumps(auto)))
     conn.commit()
     return cur.lastrowid
 
 
-def update_line(conn, line_id, patch=None, qty=None, title=None):
+def _utcnow():
+    return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+
+
+def _now():
+    return _utcnow().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _order_defaults(conn, order):
+    row = conn.execute("SELECT * FROM china_suppliers WHERE id=?",
+                       (order["supplier_id"],)).fetchone()
+    return get_defaults(dict(row)) if row else {}
+
+
+def update_line(conn, line_id, patch=None, qty=None, title=None, confirm=None):
+    """Change a line. Any field a person sets stops being "filled in
+    automatically"; `confirm` does the same for fields they looked at and
+    left alone ("all", or a list of field keys)."""
     line = _line(conn, line_id)
     _require(_order(conn, line["china_order_id"]), EDITABLE, "its lines are locked")
     spec = clean_spec(patch or {}, line["spec"])
+    auto = line["auto"]
+    touched = set(patch or {})
+    if confirm == "all":
+        touched |= set(auto["src"])
+    elif confirm:
+        touched |= {str(k) for k in confirm}
+    auto["src"] = {k: v for k, v in auto["src"].items()
+                   if k not in touched and spec.get(k)}
     new_qty = line["qty"]
     if qty is not None:
         try:
@@ -544,10 +626,58 @@ def update_line(conn, line_id, patch=None, qty=None, title=None):
         if not 1 <= new_qty <= MAX_QTY:
             raise ChinaError("Quantity must be at least 1.")
     new_title = line["title"] if title is None else (_text(title, 200) or line["title"])
-    conn.execute("UPDATE china_lines SET spec_json=?, qty=?, title=? WHERE id=?",
-                 (json.dumps(spec), new_qty, new_title, line_id))
+    conn.execute("UPDATE china_lines SET spec_json=?, qty=?, title=?, auto_json=? "
+                 "WHERE id=?",
+                 (json.dumps(spec), new_qty, new_title, json.dumps(auto), line_id))
     conn.commit()
     return line["china_order_id"]
+
+
+def autofill_merge(conn, line_id, fill=None, state=None, note=None, reset=()):
+    """The background filler's only way to write a line. `fill(spec, src)`
+    runs against the line as it is at this instant, inside a write lock, so
+    a choice a person made while the photo was being read is never lost.
+    `reset` drops values that came from the named sources before filling."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        line = _line(conn, line_id)
+        if _order(conn, line["china_order_id"])["status"] not in EDITABLE:
+            conn.rollback()
+            return None
+        spec, auto = dict(line["spec"]), dict(line["auto"])
+        src = dict(auto.get("src") or {})
+        for key in [k for k, v in src.items() if v in reset]:
+            spec.pop(key, None)
+            src.pop(key, None)
+        if fill:
+            spec, src = fill(spec, src)
+        auto["src"] = src
+        if state is not None:
+            auto["state"], auto["at"] = state, _now()
+        if note is not None:
+            auto["note"] = _text(note, 200)
+        conn.execute("UPDATE china_lines SET spec_json=?, auto_json=? WHERE id=?",
+                     (json.dumps(spec), json.dumps(auto), line_id))
+        conn.commit()
+        return spec
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def auto_state(auto):
+    """queued/running/done/failed, with a job nobody is running any more
+    (the server restarted mid-read) reported as finished rather than
+    spinning on the page for ever."""
+    state = auto.get("state") or ""
+    if state in ("queued", "running"):
+        try:
+            at = datetime.datetime.strptime(auto.get("at") or "", "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            return "done"
+        if (_utcnow() - at).total_seconds() > 420:
+            return "done"
+    return state
 
 
 def remove_line(conn, line_id):
@@ -937,12 +1067,20 @@ def staff_order(conn, order_id, admin=False):
         else:
             summary += [spec.get("size") or "", spec.get("caseC") or "",
                         spec.get("strap") or ""]
+        import china_autofill
+        marks = {k: china_autofill.SOURCE_LABEL.get(v, "filled in automatically")
+                 for k, v in line["auto"]["src"].items()
+                 if active(FIELD[k], spec)}
         draft.append({
             "id": line["id"], "no": no, "ref": line["ref"], "title": line["title"] or "",
             "order_id": line["order_id"], "spec": spec, "qty": line["qty"],
             "photos": line["photos"], "missing": gaps,
             "summary": " · ".join(x for x in summary if x),
-            "changed": bool(order["version"]) and line["id"] in changed})
+            "changed": bool(order["version"]) and line["id"] in changed,
+            "auto": marks, "unchecked": len(marks),
+            "auto_state": auto_state(line["auto"]),
+            "auto_note": line["auto"].get("note") or "",
+            "same_as": line["auto"].get("same_as") or ""})
     pending = [c["text"] for c in pending_changes(order, lines)]
     version = int(order["version"] or 0)
     doc = her_doc(order)
@@ -955,6 +1093,9 @@ def staff_order(conn, order_id, admin=False):
         "created": _day(order.get("created_at")),
         "editable": order["status"] in EDITABLE,
         "lines": draft, "bad": bad, "pending": pending,
+        "unchecked": sum(l["unchecked"] for l in draft) if order["status"] in EDITABLE else 0,
+        "filling": order["status"] in EDITABLE and any(
+            l["auto_state"] in ("queued", "running") for l in draft),
         "pieces": sum(int(l["qty"]) for l in lines),
         "can_send": bool(draft) and not bad and order["status"] in EDITABLE
                     and (not version or bool(pending)),

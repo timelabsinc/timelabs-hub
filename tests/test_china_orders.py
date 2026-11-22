@@ -7,6 +7,7 @@ import sqlite3
 import tempfile
 import unittest
 
+import china_autofill
 import china_lib
 
 JPG = b"\xff\xd8\xff\xe0" + b"0" * 64
@@ -118,12 +119,16 @@ class SpecRuleTests(ChinaCase):
         self.assertEqual(china_lib.type_name(spec), "8285 hands")
         self.assertEqual(china_lib.size_text(spec), "for 8285")
 
-    def test_prefill_reads_build_facts_only(self):
+    def test_a_new_line_starts_from_the_order_form_and_the_usual_buy(self):
         cid, line = self.ready_order()
-        fresh = china_lib.add_order_line(self.conn, cid, self.our_order(8))
-        spec = china_lib._line(self.conn, fresh)["spec"]
-        self.assertEqual(spec, {"size": "39mm", "family": "NH35", "caseC": "Silver",
-                                "dialColour": "White"})
+        fresh = china_lib._line(self.conn, china_lib.add_order_line(
+            self.conn, cid, self.our_order(8)))
+        self.assertEqual(fresh["spec"], {
+            "size": "39mm", "family": "NH35", "caseC": "Silver", "dialColour": "White",
+            "kind": "Watch parts", "dial": "Included", "hands": "Included",
+            "movement": "Not included"})
+        self.assertEqual(fresh["auto"]["src"]["size"], "order")
+        self.assertEqual(fresh["auto"]["src"]["movement"], "default")
 
 
 class RoutingTests(ChinaCase):
@@ -328,6 +333,160 @@ class HerEditTests(ChinaCase):
         self.assertEqual((order["status"], order["tracking"]), ("sent", "DHL 4455"))
         self.assertEqual(self.conn.execute(
             "SELECT status FROM orders WHERE id=7").fetchone()[0], "pending")
+
+
+LISTING = {
+    "title": "SEIJUST | Galaxy Burst Dial (Stardust)",
+    "tags": ["colour-black", "line-seijust", "strap-jubilee", "strap-steel", "style-galaxy"],
+    "descriptionHtml": (
+        "<p>Bring the cosmos to your wrist.</p><ul>"
+        "<li><b>Dial:</b> Galaxy Burst (Stardust) — deep blue &amp; purple</li>"
+        "<li><b>Case &amp; bracelet:</b> 904L stainless steel</li>"
+        "<li><b>Movement:</b> Seiko NH35 automatic</li>"
+        "<li><b>Case diameter:</b> 36mm / 39mm (select your size)</li>"
+        "<li><b>Thickness:</b> 12.9mm</li></ul>")}
+OLD_LISTING = {
+    "title": "GMTIKO | Bruce Wayne", "tags": ["colour-black", "strap-steel"],
+    "descriptionHtml": (
+        "<p>featuring the Seiko NH34 automatic movement. A 40 mm watch with the next "
+        "features: Diameter: 40mm (excluding the crown) Movement: Seiko NH34 automatic "
+        "movement Thickness: 12mm Case: 904L stainless steel Bezel: Ceramic</p>")}
+CHOICE = [{"name": "Size (mm)", "value": "36"}, {"name": "Belt/Strap", "value": "Oyster"},
+          {"name": "Logo", "value": "TLCO Logo"}]
+
+
+class AutofillTests(ChinaCase):
+    def test_listing_is_read_in_both_description_styles(self):
+        new = china_autofill.from_listing(LISTING)
+        self.assertEqual(new, {"family": "NH35", "strap": "Jubilee bracelet",
+                               "dialColour": "Galaxy Burst (Stardust), deep blue & purple"})
+        old = china_autofill.from_listing(OLD_LISTING)
+        self.assertEqual(old, {"family": "NH34 GMT", "size": "40mm", "dialColour": "Black"})
+        self.assertTrue(china_autofill.steel_listing(OLD_LISTING))
+
+    def test_two_sizes_on_a_listing_are_not_guessed_between(self):
+        self.assertNotIn("size", china_autofill.from_listing(LISTING))
+
+    def test_the_customers_choice_is_read_exactly(self):
+        self.assertEqual(china_autofill.from_choice(CHOICE), {
+            "size": "36mm", "strap": "Oyster bracelet", "logo": "TL.CO"})
+        self.assertEqual(china_autofill.from_choice(
+            [{"name": "Color", "value": "Two Tone Rose Gold"},
+             {"name": "Title", "value": "Default Title"}]),
+            {"caseC": "Two-tone rose gold"})
+
+    def test_sources_fill_in_order_of_trust_and_say_who_filled(self):
+        spec, src, _ = china_autofill.first_fill(
+            self.conn, LISTING["title"], None, china_autofill.FIRST_DEFAULTS)
+        spec, src = china_autofill.second_fill(
+            spec, src, LISTING, CHOICE,
+            {"strap": "Jubilee bracelet", "caseC": "Gold", "handsColour": "Silver",
+             "logo": "SEIKO", "strapColour": "Silver"})
+        self.assertEqual(china_lib.missing(spec), [])
+        self.assertEqual((spec["strap"], src["strap"]), ("Oyster bracelet", "choice"))
+        self.assertEqual((spec["logo"], src["logo"]), ("TL.CO", "choice"))
+        self.assertEqual((spec["size"], src["size"]), ("36mm", "choice"))
+        self.assertEqual((spec["family"], src["family"]), ("NH35", "listing"))
+        self.assertEqual((spec["caseC"], src["caseC"]), ("Gold", "photo"))
+        self.assertEqual((spec["caseFinish"], src["caseFinish"]), ("Plain", "assumed"))
+        self.assertEqual(src["movement"], "default")
+
+    def test_the_customers_choice_beats_an_automatic_guess_only(self):
+        spec, src = china_autofill.second_fill(
+            {"strap": "Jubilee bracelet", "logo": "SEIKO"}, {"strap": "title"},
+            options=CHOICE, final=False)
+        self.assertEqual(spec["strap"], "Oyster bracelet")      # a guess: replaced
+        self.assertEqual(spec["logo"], "SEIKO")                 # a person's: kept
+        self.assertNotIn("logo", src)
+
+    def test_plain_steel_is_assumed_only_when_the_listing_says_so(self):
+        spec, src = china_autofill.second_fill({}, {}, OLD_LISTING)
+        self.assertEqual((spec["caseC"], src["caseC"]), ("Silver", "assumed"))
+        gold = dict(OLD_LISTING, tags=["style-gold-tone"])
+        self.assertNotIn("caseC", china_autofill.second_fill({}, {}, gold)[0])
+
+    def test_vision_reply_is_parsed_strictly(self):
+        reply = ('Here you go:\n{"case_colour": "silver", "case_finish": "Plain", '
+                 '"strap_type": "Mesh bracelet", "strap_colour": "silver", '
+                 '"dial_colour": "black with <b>gold</b> markers", "dial_logo": "Seiko", '
+                 '"hands_colour": "", "extra": {"x": 1}}')
+        self.assertEqual(china_autofill.parse_vision(reply), {
+            "caseC": "Silver", "caseFinish": "Plain", "strap": "Mesh bracelet",
+            "strapColour": "Silver", "dialColour": "Black with <b>gold</b> markers",
+            "logo": "SEIKO"})
+        self.assertEqual(china_autofill.parse_vision("I cannot see the image."), {})
+        self.assertNotIn("logo", china_autofill.parse_vision('{"dial_logo": "No logo"}'))
+        self.assertEqual(china_autofill.parse_vision('{"case_colour": ["x"]}'), {})
+
+    def test_a_persons_pick_is_never_overwritten_by_the_background_fill(self):
+        cid = china_lib.create_order(self.conn, self.supplier["id"], "staff")
+        line = china_lib.add_order_line(self.conn, cid, self.our_order())
+        china_lib.update_line(self.conn, line, {"strap": "Leather strap", "caseC": "Black"})
+        china_lib.autofill_merge(
+            self.conn, line, state="done",
+            fill=lambda s, m: china_autofill.second_fill(
+                s, m, LISTING, CHOICE, {"caseC": "Gold", "strapColour": "Brown"}))
+        got = china_lib._line(self.conn, line)
+        self.assertEqual((got["spec"]["strap"], got["spec"]["caseC"]),
+                         ("Leather strap", "Black"))
+        self.assertEqual(got["spec"]["strapColour"], "Brown")
+        self.assertNotIn("strap", got["auto"]["src"])
+        self.assertEqual(got["auto"]["src"]["strapColour"], "photo")
+
+    def test_touching_or_confirming_a_detail_clears_its_mark(self):
+        cid = china_lib.create_order(self.conn, self.supplier["id"], "staff")
+        line = china_lib.add_order_line(self.conn, cid, self.our_order())
+        view = china_lib.staff_order(self.conn, cid)["lines"][0]
+        self.assertEqual(view["auto"]["movement"], "your default")
+        self.assertEqual(view["unchecked"], 8)
+        china_lib.update_line(self.conn, line, {"movement": "Not included"})
+        china_lib.update_line(self.conn, line, confirm=["size"])
+        view = china_lib.staff_order(self.conn, cid)["lines"][0]
+        self.assertNotIn("movement", view["auto"])
+        self.assertNotIn("size", view["auto"])
+        china_lib.update_line(self.conn, line, confirm="all")
+        self.assertEqual(china_lib.staff_order(self.conn, cid)["unchecked"], 0)
+
+    def test_the_same_watch_reuses_the_last_sent_details(self):
+        cid, line = self.ready_order()
+        self.send(cid)
+        other = china_lib.create_order(self.conn, self.supplier["id"], "staff")
+        again = china_lib._line(self.conn, china_lib.add_order_line(
+            self.conn, other, self.our_order(9, watch_size="", movement="",
+                                             case_colour="", dial_colour="")))
+        self.assertEqual(china_lib.missing(again["spec"], 1, 1), [])
+        self.assertEqual(again["auto"]["src"]["strap"], "history")
+        self.assertEqual(again["auto"]["same_as"], china_lib.code(cid))
+
+    def test_marks_and_sources_never_reach_her(self):
+        cid = china_lib.create_order(self.conn, self.supplier["id"], "staff")
+        line = china_lib.add_order_line(self.conn, cid, self.our_order())
+        china_lib.update_line(self.conn, line, FULL)
+        china_lib.autofill_merge(self.conn, line, state="done", note="photo unreadable",
+                                 fill=lambda s, m: (s, dict(m, logo="photo")))
+        self.send(cid)
+        blob = json.dumps(china_lib.public_orders(self.conn, self.supplier["id"])) \
+            + self.order(cid)["sent_json"]
+        for word in ("photo unreadable", "auto", "history", "assumed", "src"):
+            self.assertNotIn(word, blob)
+
+    def test_the_usual_buy_can_be_changed_or_emptied(self):
+        sid = self.supplier["id"]
+        self.assertEqual(china_lib.get_defaults(self.supplier)["movement"], "Not included")
+        china_lib.set_defaults(self.conn, sid, {"movement": "Included"})
+        row = dict(self.conn.execute("SELECT * FROM china_suppliers").fetchone())
+        self.assertEqual(china_lib.get_defaults(row)["movement"], "Included")
+        china_lib.set_defaults(self.conn, sid, {"movement": "", "kind": ""})
+        row = dict(self.conn.execute("SELECT * FROM china_suppliers").fetchone())
+        self.assertEqual(china_lib.get_defaults(row), {"dial": "Included", "hands": "Included"})
+        with self.assertRaises(china_lib.ChinaError):
+            china_lib.set_defaults(self.conn, sid, {"movement": "Sometimes"})
+
+    def test_a_stalled_read_stops_showing_as_running(self):
+        self.assertEqual(china_lib.auto_state({"state": "running",
+                                               "at": "2020-01-01 00:00:00"}), "done")
+        self.assertEqual(china_lib.auto_state({"state": "running",
+                                               "at": china_lib._now()}), "running")
 
 
 if __name__ == "__main__":

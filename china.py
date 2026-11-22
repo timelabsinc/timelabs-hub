@@ -56,6 +56,14 @@ CSS = r"""
 .cn-fld .hint{color:var(--bad);font-size:12.5px;margin-top:5px;font-weight:600}
 .cn-fld .lock{font-size:12px;color:var(--muted);margin-top:5px}
 .cn-fld.wide{grid-column:1/-1}
+.cn-fld.auto>.lab{color:var(--accent-ink)}
+.cn-fld.auto .cn-opt[aria-pressed="true"]{border-style:dashed}
+.cn-fld.auto .cn-txt{border-color:var(--accent);border-style:dashed}
+.cn-src{font:inherit;font-size:11px;font-weight:650;letter-spacing:0;text-transform:none;margin-left:6px;padding:2px 8px;border-radius:999px;
+  border:1px solid var(--accent);background:var(--accent-bg);color:var(--accent-ink);cursor:pointer}
+.cn-banner.cn-auto{border-style:solid;border-color:var(--accent);background:var(--accent-bg);color:var(--accent-ink)}
+.cn-gate p.check{color:var(--accent-ink);font-weight:600}
+.cn-defs{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px 18px}
 .cn-opts{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
 .cn-opt{min-height:38px;padding:6px 12px;border-radius:9px;border:1px solid var(--border-2);background:var(--card);color:var(--body);font:inherit;font-weight:600;font-size:13.5px;cursor:pointer}
 .cn-opt[aria-pressed="true"]{background:var(--accent-bg);border-color:var(--accent);color:var(--accent-ink)}
@@ -124,7 +132,13 @@ function showList(){
       (d.link?'<div class="cn-linkbox"><span class="cn-meta">Her private page</span><code>'+esc(d.link)+'</code>'+
       '<button type="button" class="cn-btn" id="cn-copylink">Copy link</button><button type="button" class="cn-btn danger" id="cn-reset">Replace link</button></div>'
       :'<div class="cn-banner">Her page link is kept by the admins, because it shows her prices.</div>')+
-      (cards?'<div class="cn-cards">'+cards+'</div>':'<div class="cn-banner">No China orders yet. Start one, or pick China on an order in Orders.</div>');
+      (cards?'<div class="cn-cards">'+cards+'</div>':'<div class="cn-banner">No China orders yet. Start one, or pick China on an order in Orders.</div>')+
+      '<div class="cn-wrapbox"><div><b style="color:var(--ink)">Your usual buy</b><div class="cn-meta">Every new line starts with these picked. You can still change them on any line.</div></div><div class="cn-defs">'+
+      ['kind','dial','hands','movement'].map(function(k){
+        var f=FIELDS.filter(function(x){return x.k===k;})[0], cur=(d.defaults||{})[k]||'';
+        return '<div class="cn-fld"><span class="lab">'+esc(f.label)+'</span><div class="cn-opts">'+f.opts.map(function(x){
+          return '<button type="button" class="cn-opt" data-def="'+k+'" data-v="'+esc(x)+'" aria-pressed="'+(cur===x)+'">'+esc(x)+'</button>';}).join('')+'</div></div>';
+      }).join('')+'</div></div>';
     $('cn-new').onclick=function(){post('/create',{}).then(function(r){location.hash='CN-'+('000'+r.id).slice(-4);}).catch(fail);};
     if($('cn-copylink')) $('cn-copylink').onclick=function(){copy(d.link,'Link copied. Send it to her once; it stays the same.');};
     $('cn-rename').onclick=function(){var n=window.prompt('Supplier name (she sees this on her page):',d.supplier);if(n)post('/supplier/rename',{name:n}).then(showList).catch(fail);};
@@ -141,7 +155,18 @@ function showOrder(code){
     $('cn-root').innerHTML='<a class="cn-back" href="#">&larr; All China orders</a><div class="cn-banner warn">'+esc(e.message)+'</div>';});};
   if(LIST) go(); else api('/list').then(function(d){LIST=d;go();}).catch(fail);
 }
-function set(d){CUR=d;draw();}
+var pollT;
+function set(d){
+  /* when the automatic fill finishes, open only the lines that still need a pick */
+  if(CUR&&CUR.id===d.id&&CUR.filling&&!d.filling) d.lines.forEach(function(l){if(l.missing.length)OPENL[l.id]=true;});
+  CUR=d;draw();
+}
+function poll(){
+  if(!CUR||!CUR.filling) return;
+  var a=document.activeElement, typing=a&&a.matches&&a.matches('input')&&a.type!=='file';
+  if(typing||!$('cn-modal').hidden){pollT=setTimeout(poll,2500);return;}
+  api('/order?id='+CUR.id).then(function(d){if(CUR&&CUR.id===d.id)set(d);}).catch(function(){pollT=setTimeout(poll,5000);});
+}
 function draw(){
   var y=window.scrollY, o=CUR;
   var tabs='<div class="cn-tabs" role="tablist">'+[['order','1. Your order'],['sheet','2. The sheet'],['her','3. Her version']].map(function(t){
@@ -149,6 +174,7 @@ function draw(){
   $('cn-root').innerHTML='<a class="cn-back" href="#">&larr; All China orders</a>'+tabs+'<div id="cn-view" class="cn-page"></div>';
   $('cn-view').innerHTML=TAB==='order'?orderTab(o):(TAB==='sheet'?sheetTab(o):herTab(o));
   window.scrollTo(0,y);
+  clearTimeout(pollT); if(o.filling) pollT=setTimeout(poll,2500);
 }
 function gate(o){
   var why, btn='';
@@ -165,7 +191,10 @@ function gate(o){
   if(o.status==='shipped') more='<button type="button" class="cn-btn" data-act="received">Mark received</button><button type="button" class="cn-btn danger" data-act="cancelled">Cancel order</button>';
   if(o.status==='draft'&&o.version) more='<button type="button" class="cn-btn danger" data-act="cancelled">Cancel order</button>';
   return '<div class="cn-gate"><div class="m"><h2>Order '+o.code+' '+chip(o.status,o.version?', version '+o.version:'')+'</h2>'+
-    '<p>'+o.lines.length+' lines, '+o.pieces+' pieces. Ships to our India address.</p>'+why+'</div>'+btn+'</div>'+
+    '<p>'+o.lines.length+' lines, '+o.pieces+' pieces. Ships to our India address.</p>'+why+
+    (o.filling?'<p class="check">Reading the store listing and the photos. Details are still being filled in.</p>'
+      :(o.unchecked?'<p class="check">'+o.unchecked+' details were filled in automatically and are not checked yet. Open the lines marked Check.</p>':''))+
+    '</div>'+btn+'</div>'+
     (o.her_shipped&&o.status==='sent'?'<div class="cn-banner">She marked this shipped on '+esc(o.her_shipped)+'. Tracking: <b>'+esc(o.tracking)+'</b>. Press Confirm shipped once you have checked it.</div>':'')+
     (o.tracking&&o.status!=='sent'?'<div class="cn-banner">Tracking from her: <b>'+esc(o.tracking)+'</b></div>':'')+
     (o.pending.length?'<div class="cn-wrapbox"><b style="color:var(--ink)">Not sent yet</b><ul class="cn-list">'+o.pending.map(function(t){return '<li>'+esc(t)+'</li>';}).join('')+'</ul></div>':'')+
@@ -174,6 +203,7 @@ function gate(o){
 function field(f,l,o){
   var spec=l.spec; if(!active(f,spec)) return '';
   var val=spec[f.k]||'', miss=!val, locked=f.lock&&spec.kind==='Complete watch', dis=(!o.editable||locked)?' disabled':'', inner;
+  var src=(o.editable&&l.auto&&l.auto[f.k])||'';
   if(f.text){
     inner='<input class="cn-txt" data-f="'+f.k+'" data-l="'+l.id+'" value="'+esc(val)+'" maxlength="120" placeholder="'+esc(f.ph||'')+'" aria-label="'+esc(f.label)+'"'+(o.editable?'':' disabled')+'>';
   } else {
@@ -183,18 +213,28 @@ function field(f,l,o){
       (f.other?'<input class="cn-txt cn-other" data-f="'+f.k+'" data-l="'+l.id+'" value="'+esc(known?'':val)+'" maxlength="60" placeholder="Other" aria-label="'+esc(f.label)+', other"'+dis+'>':'')+'</div>'+
       (locked?'<div class="lock">A complete watch always includes this.</div>':'');
   }
-  return '<div class="cn-fld'+(miss?' miss':'')+'"><span class="lab">'+esc(f.label)+'</span>'+inner+(miss?'<div class="hint">Needed before sending.</div>':'')+'</div>';
+  return '<div class="cn-fld'+(miss?' miss':'')+(src?' auto':'')+'"><span class="lab">'+esc(f.label)+
+    (src?'<button type="button" class="cn-src" data-ok="'+f.k+'" data-l="'+l.id+'" title="Tap if this is right">'+esc(src)+' · tap if right</button>':'')+
+    '</span>'+inner+(miss?'<div class="hint">Needed before sending.</div>':'')+'</div>';
 }
 function lineHtml(l,o){
-  var open=!!OPENL[l.id], state=l.missing.length?'<span class="cn-chip bad">'+l.missing.length+' missing</span>':(l.changed?'<span class="cn-chip gold">Changed</span>':'<span class="cn-chip ok">Ready</span>');
+  var busy=o.editable&&(l.auto_state==='queued'||l.auto_state==='running');
+  var open=!!OPENL[l.id], state=busy?'<span class="cn-chip neutral">Reading…</span>'
+    :(l.missing.length?'<span class="cn-chip bad">'+l.missing.length+' missing</span>'
+    :(o.editable&&l.unchecked?'<span class="cn-chip gold">Check '+l.unchecked+'</span>'
+    :(l.changed?'<span class="cn-chip gold">Changed</span>':'<span class="cn-chip ok">Ready</span>')));
   var thumbs=l.photos.length?l.photos.slice(0,2).map(function(p){return '<img src="'+CN_PHOTO(o.code,p)+'" alt="Reference photo" data-z loading="lazy">';}).join(''):'<span class="none">No photo</span>';
   var h='<article class="cn-line'+(l.missing.length?' bad':'')+'"><div class="cn-lhead" role="button" tabindex="0" data-toggle="'+l.id+'" aria-expanded="'+open+'">'+
     '<span class="cn-lno">'+l.no+'</span><span class="cn-lph cn-ph">'+thumbs+'</span>'+
     '<span class="cn-lmain"><b>'+esc(l.title||l.summary)+'</b><span>'+esc(l.summary)+'</span><span class="ref">'+esc(l.ref)+'</span></span>'+
     '<span class="cn-lend"><span class="cn-lqty">&times;'+l.qty+'</span>'+state+'</span></div>';
   if(!open) return h+'</article>';
-  var ed=o.editable;
-  h+='<div class="cn-lbody">'+FIELDS.map(function(f){return field(f,l,o);}).join('')+
+  var ed=o.editable, top='';
+  if(busy) top='<div class="cn-fld wide"><div class="cn-banner cn-auto">Reading the store listing and the photo. Details appear here in a moment.</div></div>';
+  else if(ed&&(l.unchecked||l.auto_note)) top='<div class="cn-fld wide"><div class="cn-banner cn-auto">'+
+    (l.unchecked?'<b>'+l.unchecked+' details were filled in automatically</b> and are marked below'+(l.same_as?' (some are copied from '+esc(l.same_as)+')':'')+'. Change any that are wrong, then press All correct. ':'')+
+    esc(l.auto_note)+(l.unchecked?'<div class="cn-row" style="margin-top:8px"><button type="button" class="cn-btn" data-allok="'+l.id+'">All correct</button></div>':'')+'</div></div>';
+  h+='<div class="cn-lbody">'+top+FIELDS.map(function(f){return field(f,l,o);}).join('')+
     '<div class="cn-fld"><span class="lab">Quantity</span><span class="cn-step"><button type="button" data-q="'+l.id+'" data-d="-1" aria-label="One less"'+(ed?'':' disabled')+'>&minus;</button>'+
     '<input data-qty="'+l.id+'" inputmode="numeric" value="'+l.qty+'" aria-label="Quantity"'+(ed?'':' disabled')+'><button type="button" data-q="'+l.id+'" data-d="1" aria-label="One more"'+(ed?'':' disabled')+'>+</button></span></div>'+
     '<div class="cn-fld"><span class="lab">Note for the supplier (she will see this)</span><input class="cn-txt" data-f="note" data-l="'+l.id+'" value="'+esc(l.spec.note||'')+'" maxlength="300" placeholder="Only what the choices do not cover. No customer details."'+(ed?'':' disabled')+'></div>'+
@@ -202,7 +242,8 @@ function lineHtml(l,o){
       return '<span class="cn-hp"><img src="'+CN_PHOTO(o.code,p)+'" alt="Reference photo" data-z tabindex="0" loading="lazy">'+(ed?'<button type="button" data-pdel="'+esc(p)+'" data-l="'+l.id+'" aria-label="Remove this photo">&times;</button>':'')+'</span>';}).join('')+
       (ed?'<span class="cn-btn cn-file">Add photo<input type="file" accept="image/*" multiple data-up="'+l.id+'" aria-label="Add photo"></span>':'')+'</div>'+
       (l.photos.length?'':'<div class="hint">Needed before sending. The photo is the main brief.</div>')+'</div>'+
-    (ed?'<div class="cn-fld wide"><button type="button" class="cn-btn danger" data-rm="'+l.id+'">Remove this line</button></div>':'')+'</div>';
+    (ed?'<div class="cn-fld wide"><div class="cn-row"><button type="button" class="cn-btn" data-reread="'+l.id+'"'+(busy?' disabled':'')+'>Read listing and photo again</button>'+
+      '<button type="button" class="cn-btn danger" data-rm="'+l.id+'">Remove this line</button></div></div>':'')+'</div>';
   return h+'</article>';
 }
 function orderTab(o){
@@ -238,7 +279,15 @@ document.addEventListener('click',function(e){
   var t=e.target; if(!t.closest) return;
   if(t.closest('img[data-z]')) return;
   var tab=t.closest('[data-tab]'); if(tab&&CUR){TAB=tab.dataset.tab;draw();window.scrollTo(0,0);return;}
-  var opt=t.closest('.cn-opt'); if(opt&&CUR){var sp={};sp[opt.dataset.f]=opt.getAttribute('aria-pressed')==='true'?'':opt.dataset.v;update(+opt.dataset.l,{spec:sp});return;}
+  var def=t.closest('[data-def]'); if(def){var dp={};dp[def.dataset.def]=def.getAttribute('aria-pressed')==='true'?'':def.dataset.v;post('/defaults',dp).then(showList).catch(fail);return;}
+  var okb=t.closest('[data-ok]'); if(okb&&CUR){update(+okb.dataset.l,{confirm:[okb.dataset.ok]});return;}
+  var allok=t.closest('[data-allok]'); if(allok&&CUR){update(+allok.dataset.allok,{confirm:'all'});return;}
+  var rr=t.closest('[data-reread]'); if(rr&&CUR){post('/line/autofill',{line:+rr.dataset.reread}).then(set).catch(fail);return;}
+  /* a second tap on a picked choice clears it, unless the choice was filled in
+     automatically: then the tap means "yes, that is right" */
+  var opt=t.closest('.cn-opt'); if(opt&&CUR){
+    var ln=CUR.lines.filter(function(x){return x.id==opt.dataset.l;})[0], auto=ln&&ln.auto&&ln.auto[opt.dataset.f], sp={};
+    sp[opt.dataset.f]=(opt.getAttribute('aria-pressed')==='true'&&!auto)?'':opt.dataset.v;update(+opt.dataset.l,{spec:sp});return;}
   var q=t.closest('[data-q]'); if(q&&CUR){var l=CUR.lines.filter(function(x){return x.id==q.dataset.q;})[0];update(l.id,{qty:Math.max(1,l.qty+(+q.dataset.d))});return;}
   var pd=t.closest('[data-pdel]'); if(pd&&CUR){post('/line/photo/remove',{line:+pd.dataset.l,name:pd.dataset.pdel}).then(set).catch(fail);return;}
   var rm=t.closest('[data-rm]'); if(rm&&CUR){if(window.confirm('Remove this line from the order?'))post('/line/remove',{line:+rm.dataset.rm}).then(set).catch(fail);return;}
@@ -247,6 +296,7 @@ document.addEventListener('click',function(e){
   var act=a.dataset.act, id=CUR.id;
   if(act==='send'){
     var words=CUR.version?'Send version '+(CUR.version+1)+' to her? Changed lines will be marked on her page.':'Send this order to her? It appears on her page at once.';
+    if(CUR.unchecked) words=CUR.unchecked+' details were filled in automatically and have not been checked.\n\n'+words;
     if(window.confirm(words)) post('/send',{id:id}).then(function(d){set(d);cnToast('Sent. Version '+d.version+' is on her page.');}).catch(fail);
   } else if(act==='shipped'||act==='received'||act==='cancelled'){
     var ask={shipped:'Confirm this order has shipped from China? The orders on it move to Shipped from China.',received:'Mark this order received in India? The orders on it move to Received.',cancelled:'Cancel this China order? She will see it as cancelled, and its orders go back to Pending.'}[act];
@@ -255,7 +305,7 @@ document.addEventListener('click',function(e){
     if(window.confirm('Delete this draft?')) post('/delete',{id:id}).then(function(){location.hash='';}).catch(fail);
   } else if(act==='stock'){
     var name=window.prompt('Name this line for yourself (she will not see it). For example: Stardust 36mm stock');
-    if(name) post('/line/add',{id:id,title:name}).then(function(d){OPENL[d.lines[d.lines.length-1].id]=true;set(d);}).catch(fail);
+    if(name) post('/line/add',{id:id,title:name}).then(function(d){set(d);}).catch(fail);
   } else if(act==='pick'){ openPick(); }
   else if(act==='msg'){ copy('Hello, order '+CUR.code+' (version '+CUR.version+') is on your page: '+LIST.link,'Message copied.'); }
 });
@@ -285,7 +335,7 @@ function addPicked(){
   var ids=Array.prototype.map.call($('cn-pickbody').querySelectorAll('input:checked'),function(x){return +x.value;});
   if(!ids.length){closePick();return;}
   post('/line/add',{id:CUR.id,order_ids:ids}).then(function(d){
-    closePick(); d.lines.forEach(function(l){if(l.missing.length&&ids.indexOf(l.order_id)>=0)OPENL[l.id]=true;});
+    closePick(); if(!d.filling) d.lines.forEach(function(l){if(l.missing.length&&ids.indexOf(l.order_id)>=0)OPENL[l.id]=true;});
     set(d); if(d.skipped&&d.skipped.length)cnToast(d.skipped[0]);
   }).catch(fail);
 }

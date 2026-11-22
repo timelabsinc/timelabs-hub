@@ -16,11 +16,13 @@ this module importing the server, which would run its migrations on import.
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import threading
 import urllib.parse
 
+import china_autofill
 import china_lib
 import china_pages
 from china_lib import ChinaError
@@ -36,6 +38,11 @@ EXPORT_SLOTS = threading.BoundedSemaphore(2)
 MIME = {"xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         "pdf": "application/pdf", "png": "image/png",
         "jpg": "image/jpeg", "webp": "image/webp"}
+# One line is read at a time: each read is a store lookup plus a vision-model
+# run, and a ten-line order must not start ten of them at once.
+AUTOFILL_SLOT = threading.BoundedSemaphore(1)
+CODEX_BIN = "/usr/local/bin/codex"
+VISION_TIMEOUT = 90
 _SCHEMA_LOCK = threading.Lock()
 _schema_ready = False
 
@@ -159,6 +166,133 @@ def _fail(h, error):
     h._json(error.status, {"error": str(error)})
 
 
+# ----------------------------------------------------------------- autofill
+def _read_photo(order_id, photos):
+    """What a vision model reads off a line's first two photos, or {}.
+
+    Uses the Codex CLI with the photo attached (`-i`), because that is the
+    one route on this box where the model is certain to receive the pixels.
+    The Hermes one-shot "vision" toolset was tried first and failed in the
+    worst way: with no working image tool it answered anyway, inventing a
+    silver strap for a watch on black rubber. An attached image cannot be
+    skipped like that.
+
+    The run is boxed in: a throwaway directory holding only copies of the
+    photos, a read-only sandbox, and the reply read from a file as text to
+    parse, never as something to act on.
+    """
+    paths = [p for p in (china_lib.photo_path(order_id, n) for n in photos[:2])
+             if p and os.path.isfile(p)]
+    if not paths or not os.path.isfile(CODEX_BIN):
+        return {}
+    work = tempfile.mkdtemp(prefix="china-photo-")
+    try:
+        cmd = [CODEX_BIN, "exec", "--skip-git-repo-check", "-C", work,
+               "--sandbox", "read-only", "-c", "model_reasoning_effort=low",
+               "-o", os.path.join(work, "answer.txt")]
+        for i, path in enumerate(paths):
+            copy = os.path.join(work, f"photo{i}{os.path.splitext(path)[1]}")
+            shutil.copyfile(path, copy)
+            cmd += ["-i", copy]
+        # The prompt goes in on stdin: -i takes several values, so a prompt
+        # placed after it would be read as one more image path.
+        done = subprocess.run(cmd, input=china_autofill.vision_prompt(len(paths)),
+                              capture_output=True, text=True, timeout=VISION_TIMEOUT)
+        answer = ""
+        if os.path.isfile(os.path.join(work, "answer.txt")):
+            with open(os.path.join(work, "answer.txt")) as f:
+                answer = f.read()
+        if done.returncode != 0 or not answer.strip():
+            print(f"[china] photo read failed: {done.stderr[-300:]}", flush=True)
+            return {}
+        return china_autofill.parse_vision(answer)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        print(f"[china] photo read failed: {e}", flush=True)
+        return {}
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _autofill_one(conn, line_id):
+    line = china_lib._line(conn, line_id)
+    if china_lib.autofill_merge(conn, line_id, state="running") is None:
+        return                                  # order is no longer editable
+    notes = []
+    product, options = None, []
+    source = None
+    if line.get("order_id"):
+        row = conn.execute("SELECT * FROM orders WHERE id=?",
+                           (line["order_id"],)).fetchone()
+        source = dict(row) if row else None
+    # The instant sources again (order form, earlier China order, product name,
+    # usual buy). A new line already has them; a line made before automatic
+    # filling existed, or one whose values were cleared, gets them here.
+    order = china_lib._order(conn, line["china_order_id"])
+    base, base_src, same_as = china_autofill.first_fill(
+        conn, line["title"], source, china_lib._order_defaults(conn, order),
+        before_id=line["id"])
+
+    def instant(spec, src):
+        for key, value in base.items():
+            china_autofill.apply(spec, src, {key: value}, base_src.get(key, "assumed"))
+        return china_lib.clean_spec(spec), src
+
+    china_lib.autofill_merge(conn, line_id, fill=instant)
+    try:
+        import shopify_api
+        if shopify_api.configured():
+            product, options = china_autofill.lookup(source, line["title"],
+                                                     shopify_api.admin_graphql)
+    except Exception as e:
+        print(f"[china] listing lookup failed for line {line_id}: {e}", flush=True)
+        notes.append("The store listing could not be read.")
+    if not product and not notes:
+        notes.append("No store listing has this exact name.")
+    # First the fast, exact sources, so the page shows them while the photo
+    # is still being read.
+    spec = china_lib.autofill_merge(
+        conn, line_id,
+        fill=lambda s, m: china_autofill.second_fill(s, m, product, options, final=False))
+    seen = {}
+    if spec is not None and line["photos"] and any(
+            not spec.get(k) for k in china_autofill.VISUAL
+            if china_lib.active(china_lib.FIELD[k], spec)):
+        seen = _read_photo(line["china_order_id"], line["photos"])
+        if not seen:
+            notes.append("The photo could not be read.")
+    elif not line["photos"]:
+        notes.append("Add a photo and the colours are read from it.")
+    china_lib.autofill_merge(
+        conn, line_id, state="done", note=" ".join(notes),
+        fill=lambda s, m: china_autofill.second_fill(s, m, product, options, seen))
+
+
+def _autofill(db, line_ids):
+    """Fill lines in from the store listing and the photo, off the request."""
+    line_ids = [int(i) for i in line_ids if i]
+    if not line_ids:
+        return
+
+    def work():
+        with AUTOFILL_SLOT:
+            for line_id in line_ids:
+                conn = _conn(db)
+                try:
+                    _autofill_one(conn, line_id)
+                except Exception as e:
+                    print(f"[china] autofill failed for line {line_id}: {e}", flush=True)
+                    try:
+                        china_lib.autofill_merge(
+                            conn, line_id, state="failed",
+                            note="The details could not be filled in automatically.")
+                    except Exception:
+                        pass
+                finally:
+                    conn.close()
+
+    threading.Thread(target=work, daemon=True).start()
+
+
 # -------------------------------------------------------------------- staff
 def _link(supplier):
     return PUBLIC_BASE + supplier["token"]
@@ -175,6 +309,7 @@ def staff_get(h, path, query, *, db, admin):
             h._json(200, {"orders": china_lib.list_orders(conn),
                           "link": _link(supplier) if admin else "",
                           "supplier": supplier["name"], "fields": china_lib.FIELDS,
+                          "defaults": china_lib.get_defaults(supplier),
                           "admin": bool(admin)})
         elif path == "/china/order":
             h._json(200, china_lib.staff_order(conn, _int(p.get("id")), admin=admin))
@@ -247,39 +382,62 @@ def staff_post(h, path, query, *, db, actor, admin, order_event, hub_event):
         if path == "/china/line/photo":
             line = _int(_params(query).get("line"), "line")
             data = _body(h, china_lib.MAX_PHOTO_BYTES)
+            first = not china_lib._line(conn, line)["photos"]
             oid = china_lib.add_line_photo(conn, line, data)
+            if first:               # a line's first photo: read the colours off it
+                china_lib.autofill_merge(conn, line, state="queued")
+                _autofill(db, [line])
             h._json(200, china_lib.staff_order(conn, oid, admin=admin))
             return
         p = _json_body(h)
         if path == "/china/create":
             supplier = china_lib.default_supplier(conn)
             oid = china_lib.create_order(conn, supplier["id"], actor)
-            skipped = []
+            skipped, new = [], []
             for source in (p.get("order_ids") or [])[:60]:
                 try:
-                    china_lib.add_order_line(conn, oid, _int(source))
+                    new.append(china_lib.add_order_line(conn, oid, _int(source)))
                 except ChinaError as e:
                     skipped.append(str(e))
+            _autofill(db, new)
             hub_event("china_order_created", f"{china_lib.code(oid)} started", actor,
                       app="orders")
             h._json(200, {"id": oid, "skipped": skipped})
         elif path == "/china/line/add":
-            oid, skipped = _int(p.get("id")), []
+            oid, skipped, new = _int(p.get("id")), [], []
             if p.get("title") is not None:
-                china_lib.add_stock_line(conn, oid, p.get("title"))
+                new.append(china_lib.add_stock_line(conn, oid, p.get("title")))
             for source in (p.get("order_ids") or [])[:60]:
                 try:
-                    china_lib.add_order_line(conn, oid, _int(source))
+                    new.append(china_lib.add_order_line(conn, oid, _int(source)))
                 except ChinaError as e:
                     skipped.append(str(e))
+            _autofill(db, new)
             out = china_lib.staff_order(conn, oid, admin=admin)
             out["skipped"] = skipped
             h._json(200, out)
         elif path == "/china/line/update":
             spec = p.get("spec") if isinstance(p.get("spec"), dict) else {}
+            confirm = p.get("confirm")
+            if confirm != "all":
+                confirm = [str(k) for k in confirm][:30] if isinstance(confirm, list) else None
             oid = china_lib.update_line(conn, _int(p.get("line"), "line"), spec,
-                                        qty=p.get("qty"), title=p.get("title"))
+                                        qty=p.get("qty"), title=p.get("title"),
+                                        confirm=confirm)
             h._json(200, china_lib.staff_order(conn, oid, admin=admin))
+        elif path == "/china/line/autofill":
+            # "Read again": drop what the photo and plain inference supplied,
+            # keep everything a person or an exact source set, and re-read.
+            line = _int(p.get("line"), "line")
+            oid = china_lib._line(conn, line)["china_order_id"]
+            if china_lib.autofill_merge(conn, line, state="queued", note="",
+                                        reset=("photo", "assumed")) is None:
+                raise ChinaError("This order's lines are locked.", 409)
+            _autofill(db, [line])
+            h._json(200, china_lib.staff_order(conn, oid, admin=admin))
+        elif path == "/china/defaults":
+            supplier = china_lib.default_supplier(conn)
+            h._json(200, {"defaults": china_lib.set_defaults(conn, supplier["id"], p)})
         elif path == "/china/line/remove":
             oid = china_lib.remove_line(conn, _int(p.get("line"), "line"))
             h._json(200, china_lib.staff_order(conn, oid, admin=admin))
