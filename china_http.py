@@ -170,7 +170,10 @@ def staff_get(h, path, query, *, db, admin):
     try:
         if path == "/china/list":
             supplier = china_lib.default_supplier(conn)
-            h._json(200, {"orders": china_lib.list_orders(conn), "link": _link(supplier),
+            # Her link shows her prices and lets its holder edit her sheet, so
+            # it is handed to admins only, like every other supplier-cost figure.
+            h._json(200, {"orders": china_lib.list_orders(conn),
+                          "link": _link(supplier) if admin else "",
                           "supplier": supplier["name"], "fields": china_lib.FIELDS,
                           "admin": bool(admin)})
         elif path == "/china/order":
@@ -196,19 +199,46 @@ def staff_get(h, path, query, *, db, admin):
         conn.close()
 
 
-def _move_orders(conn, ids, frm, to, detail, actor, order_event):
+def _move_orders(conn, ids, frm, to, why, actor, order_event):
     """Move our own orders with a China order, never past where staff put
-    them: only a row still in one of `frm` moves."""
-    moved = 0
-    marks = ",".join("?" * len(frm))
+    them: only a row still in one of `frm` moves. The timeline entry uses the
+    same "old -> new" wording /orders/update writes, so the order's history
+    reads the same whichever page moved it. Returns [(order_no, to)]."""
+    moved = []
     for oid in ids:
-        cur = conn.execute(
-            f"UPDATE orders SET status=? WHERE id=? AND status IN ({marks}) "
-            "AND COALESCE(supplier_visible,0)=0", (to, oid, *frm))
-        if cur.rowcount:
-            order_event(conn, oid, "status", detail, actor)
-            moved += 1
+        row = conn.execute(
+            "SELECT status, order_no FROM orders WHERE id=? "
+            "AND COALESCE(supplier_visible,0)=0", (oid,)).fetchone()
+        if not row or row["status"] not in frm:
+            continue
+        conn.execute("UPDATE orders SET status=? WHERE id=?", (to, oid))
+        order_event(conn, oid, "status", f"{row['status']} -> {to} ({why})", actor)
+        if row["order_no"] is not None:
+            moved.append((row["order_no"], to))
     return moved
+
+
+def _mirror(moved):
+    """Best-effort Status update in the legacy Orders sheet, off the request
+    thread. The local database is authoritative, exactly as in /orders/update,
+    which does this same write inline for a single order."""
+    if not moved:
+        return
+
+    def run():
+        try:
+            import google_api
+            import order_stages
+            access = google_api.access_token()
+            if not access:
+                return
+            for order_no, status in moved:
+                google_api.update_order_field(access, order_no, "Status",
+                                              order_stages.label(status))
+        except Exception as e:
+            print(f"[china] sheet mirror skipped: {e}", flush=True)
+
+    threading.Thread(target=run, daemon=True).start()
 
 
 def staff_post(h, path, query, *, db, actor, admin, order_event, hub_event):
@@ -261,11 +291,12 @@ def staff_post(h, path, query, *, db, actor, admin, order_event, hub_event):
             oid = _int(p.get("id"))
             out = china_lib.send(conn, oid, actor)      # leaves the transaction open
             code = out["code"]
-            _move_orders(conn, out["linked"], ("pending",), "ordered",
-                         f"ordered from the China supplier on {code}", actor, order_event)
-            _move_orders(conn, out["unlinked"], ("ordered",), "pending",
-                         f"taken off China order {code}", actor, order_event)
+            moved = _move_orders(conn, out["linked"], ("pending",), "ordered",
+                                 f"China order {code}", actor, order_event)
+            moved += _move_orders(conn, out["unlinked"], ("ordered",), "pending",
+                                  f"taken off China order {code}", actor, order_event)
             conn.commit()
+            _mirror(moved)
             hub_event("china_order_sent",
                       f"{code} version {out['version']} sent to the China supplier",
                       actor, app="orders")
@@ -277,15 +308,18 @@ def staff_post(h, path, query, *, db, actor, admin, order_event, hub_event):
                 out = china_lib.set_status(conn, oid, target)
                 code = out["code"]
                 if target == "shipped":
-                    _move_orders(conn, out["linked"], ("ordered",), "shipped",
-                                 f"shipped from China on {code}", actor, order_event)
+                    moved = _move_orders(conn, out["linked"], ("ordered",), "shipped",
+                                         f"China order {code}", actor, order_event)
                 elif target == "received":
-                    _move_orders(conn, out["linked"], ("ordered", "shipped"), "received",
-                                 f"received from China on {code}", actor, order_event)
+                    moved = _move_orders(conn, out["linked"], ("ordered", "shipped"),
+                                         "received", f"China order {code}", actor,
+                                         order_event)
                 else:
-                    _move_orders(conn, out["linked"], ("ordered",), "pending",
-                                 f"China order {code} cancelled", actor, order_event)
+                    moved = _move_orders(conn, out["linked"], ("ordered",), "pending",
+                                         f"China order {code} cancelled", actor,
+                                         order_event)
                 conn.commit()
+                _mirror(moved)
             except Exception:
                 conn.rollback()
                 raise

@@ -121,11 +121,12 @@ function showList(){
       '. She sees only what you send: our order number, the details, photos and quantity. Never a customer or a selling price.</p></div>'+
       '<div class="cn-row"><button type="button" class="cn-btn primary" id="cn-new">New China order</button>'+
       '<button type="button" class="cn-btn" id="cn-rename">Rename supplier</button></div>'+
-      '<div class="cn-linkbox"><span class="cn-meta">Her private page</span><code>'+esc(d.link)+'</code>'+
-      '<button type="button" class="cn-btn" id="cn-copylink">Copy link</button>'+(d.admin?'<button type="button" class="cn-btn danger" id="cn-reset">Replace link</button>':'')+'</div>'+
+      (d.link?'<div class="cn-linkbox"><span class="cn-meta">Her private page</span><code>'+esc(d.link)+'</code>'+
+      '<button type="button" class="cn-btn" id="cn-copylink">Copy link</button><button type="button" class="cn-btn danger" id="cn-reset">Replace link</button></div>'
+      :'<div class="cn-banner">Her page link is kept by the admins, because it shows her prices.</div>')+
       (cards?'<div class="cn-cards">'+cards+'</div>':'<div class="cn-banner">No China orders yet. Start one, or pick China on an order in Orders.</div>');
     $('cn-new').onclick=function(){post('/create',{}).then(function(r){location.hash='CN-'+('000'+r.id).slice(-4);}).catch(fail);};
-    $('cn-copylink').onclick=function(){copy(d.link,'Link copied. Send it to her once; it stays the same.');};
+    if($('cn-copylink')) $('cn-copylink').onclick=function(){copy(d.link,'Link copied. Send it to her once; it stays the same.');};
     $('cn-rename').onclick=function(){var n=window.prompt('Supplier name (she sees this on her page):',d.supplier);if(n)post('/supplier/rename',{name:n}).then(showList).catch(fail);};
     if($('cn-reset')) $('cn-reset').onclick=function(){
       if(window.confirm('Replace her link? The old link stops working at once and you must send her the new one.'))
@@ -218,7 +219,7 @@ function sheetTab(o){
   return (o.pending.length?'<div class="cn-banner warn">You have changes that are not sent. This is version '+o.version+', the one she has.</div>':'')+
     '<div class="cn-wrapbox"><div class="cn-shead"><div><h2>Order '+m.code+'</h2><div class="cn-meta">From Timelabs Co. '+esc(m.date)+'. Ship to our India address.</div></div>'+
     '<div class="cn-meta">Version '+m.version+' · '+m.lines.length+' lines · <b>'+m.pieces+' pieces</b></div></div>'+cnSheet(m)+downloads(o,'sent')+
-    '<div class="cn-row"><button type="button" class="cn-btn" data-act="msg">Copy a message for her</button><span class="cn-meta">The sheet is already on her page. The message only tells her to look.</span></div></div>';
+    (LIST.link?'<div class="cn-row"><button type="button" class="cn-btn" data-act="msg">Copy a message for her</button><span class="cn-meta">The sheet is already on her page. The message only tells her to look.</span></div>':'')+'</div>';
 }
 function herTab(o){
   if(!o.version) return '<div class="cn-banner">Not sent yet. Her version shows here after she opens the order and types in it.</div>';
