@@ -16,7 +16,6 @@ this module importing the server, which would run its migrations on import.
 import hashlib
 import json
 import os
-import shutil
 import subprocess
 import tempfile
 import threading
@@ -25,6 +24,7 @@ import urllib.parse
 import china_autofill
 import china_lib
 import china_pages
+import photo_reader
 from china_lib import ChinaError
 
 PUBLIC_BASE = "https://ops.timelabsco.in/cn/"
@@ -41,7 +41,6 @@ MIME = {"xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.she
 # One line is read at a time: each read is a store lookup plus a vision-model
 # run, and a ten-line order must not start ten of them at once.
 AUTOFILL_SLOT = threading.BoundedSemaphore(1)
-CODEX_BIN = "/usr/local/bin/codex"
 VISION_TIMEOUT = 90
 _SCHEMA_LOCK = threading.Lock()
 _schema_ready = False
@@ -170,50 +169,18 @@ def _fail(h, error):
 def _read_photo(order_id, photos):
     """What a vision model reads off a line's first two photos, or {}.
 
-    Uses the Codex CLI with the photo attached (`-i`), because that is the
-    one route on this box where the model is certain to receive the pixels.
-    The Hermes one-shot "vision" toolset was tried first and failed in the
-    worst way: with no working image tool it answered anyway, inventing a
-    silver strap for a watch on black rubber. An attached image cannot be
-    skipped like that.
-
-    The run is boxed in: a throwaway directory holding only copies of the
-    photos, a read-only sandbox, and the reply read from a file as text to
-    parse, never as something to act on.
+    Goes through photo_reader, which attaches the image itself. The Hermes
+    one-shot "vision" toolset was tried first and failed in the worst way:
+    with no working image tool it answered anyway, inventing a silver strap
+    for a watch on black rubber.
     """
     paths = [p for p in (china_lib.photo_path(order_id, n) for n in photos[:2])
              if p and os.path.isfile(p)]
-    if not paths or not os.path.isfile(CODEX_BIN):
+    if not paths:
         return {}
-    work = tempfile.mkdtemp(prefix="china-photo-")
-    try:
-        # Same isolation Command's /vision uses: nothing kept, no user
-        # config, no rules, read-only.
-        cmd = [CODEX_BIN, "exec", "--skip-git-repo-check", "--ephemeral",
-               "--ignore-user-config", "--ignore-rules", "-C", work,
-               "--sandbox", "read-only", "-c", "model_reasoning_effort=low",
-               "-o", os.path.join(work, "answer.txt")]
-        for i, path in enumerate(paths):
-            copy = os.path.join(work, f"photo{i}{os.path.splitext(path)[1]}")
-            shutil.copyfile(path, copy)
-            cmd += ["-i", copy]
-        # The prompt goes in on stdin: -i takes several values, so a prompt
-        # placed after it would be read as one more image path.
-        done = subprocess.run(cmd, input=china_autofill.vision_prompt(len(paths)),
-                              capture_output=True, text=True, timeout=VISION_TIMEOUT)
-        answer = ""
-        if os.path.isfile(os.path.join(work, "answer.txt")):
-            with open(os.path.join(work, "answer.txt")) as f:
-                answer = f.read()
-        if done.returncode != 0 or not answer.strip():
-            print(f"[china] photo read failed: {done.stderr[-300:]}", flush=True)
-            return {}
-        return china_autofill.parse_vision(answer)
-    except (subprocess.TimeoutExpired, OSError) as e:
-        print(f"[china] photo read failed: {e}", flush=True)
-        return {}
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
+    answer = photo_reader.ask(paths, china_autofill.vision_prompt(len(paths)),
+                              timeout=VISION_TIMEOUT)
+    return china_autofill.parse_vision(answer) if answer else {}
 
 
 def _autofill_one(conn, line_id):
