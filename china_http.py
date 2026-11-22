@@ -187,7 +187,10 @@ def _read_photo(order_id, photos):
         return {}
     work = tempfile.mkdtemp(prefix="china-photo-")
     try:
-        cmd = [CODEX_BIN, "exec", "--skip-git-repo-check", "-C", work,
+        # Same isolation Command's /vision uses: nothing kept, no user
+        # config, no rules, read-only.
+        cmd = [CODEX_BIN, "exec", "--skip-git-repo-check", "--ephemeral",
+               "--ignore-user-config", "--ignore-rules", "-C", work,
                "--sandbox", "read-only", "-c", "model_reasoning_effort=low",
                "-o", os.path.join(work, "answer.txt")]
         for i, path in enumerate(paths):
@@ -262,9 +265,18 @@ def _autofill_one(conn, line_id):
             notes.append("The photo could not be read.")
     elif not line["photos"]:
         notes.append("Add a photo and the colours are read from it.")
-    china_lib.autofill_merge(
-        conn, line_id, state="done", note=" ".join(notes),
+    spec = china_lib.autofill_merge(
+        conn, line_id,
         fill=lambda s, m: china_autofill.second_fill(s, m, product, options, seen))
+    open_now = [china_lib.LABEL[k] for k in ("size", "strap", "logo", "caseC")
+                if k in china_autofill.open_choices(product, options)
+                and spec is not None and not spec.get(k)]
+    if open_now:
+        notes.insert(0, "The store sells this watch with a choice of "
+                     + ", ".join(x.lower() for x in open_now)
+                     + " and this order has no checkout choice, so pick "
+                     + ("it" if len(open_now) == 1 else "them") + " yourself.")
+    china_lib.autofill_merge(conn, line_id, state="done", note=" ".join(notes))
 
 
 def _autofill(db, line_ids):

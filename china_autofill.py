@@ -191,25 +191,62 @@ def steel_listing(product):
             and "gold" not in title and "pvd" not in text and "two tone" not in title)
 
 
+def _option_field(name):
+    """Which line field a store option decides, or ""."""
+    name = str(name or "").strip().lower()
+    if name.startswith("size"):
+        return "size"
+    if any(word in name for word in ("strap", "belt", "bracelet")):
+        return "strap"
+    if name.startswith("logo"):
+        return "logo"
+    if name in ("color", "colour", "case", "case color", "case colour"):
+        return "caseC"
+    return ""
+
+
+def open_choices(product, options):
+    """Fields the buyer has to choose and, on this order, did not.
+
+    A listing that sells a watch in two sizes or with either logo says
+    nothing about which one THIS customer wants. With a website order the
+    checkout option answers it. Without one (an order typed in from
+    WhatsApp under the store's name) the tags, the listing's default photo
+    and another customer's earlier order are all confident and all wrong,
+    so those fields are left for a person. Strap colour follows the strap
+    and the case, so it stays open with them."""
+    chosen = set(from_choice(options))
+    out = set()
+    for option in (product or {}).get("options") or []:
+        values = {str(v).strip().lower() for v in option.get("values") or []}
+        values.discard("default title")
+        field = _option_field(option.get("name"))
+        if field and len(values) > 1 and field not in chosen:
+            out.add(field)
+    if out & {"strap", "caseC"}:
+        out.add("strapColour")
+    return out
+
+
 def from_choice(options):
     """What this customer picked at checkout: [{name, value}] from the order's
     own line item. The most specific fact there is, and it varies per order."""
     out = {}
     for option in options or []:
-        name = str(option.get("name") or "").strip().lower()
+        field = _option_field(option.get("name"))
         value = str(option.get("value") or "").strip()
         low = value.lower()
         if not value or low == "default title":
             continue
-        if name.startswith("size"):
+        if field == "size":
             m = re.fullmatch(r"(\d{2}(?:\.\d)?)\s*(mm)?", low)
             if m:
                 out["size"] = m.group(1) + "mm"
-        elif "strap" in name or "belt" in name or "bracelet" in name:
+        elif field == "strap":
             strap = _strap(value)
             if strap:
                 out["strap"] = strap
-        elif name.startswith("logo"):
+        elif field == "logo":
             if "tlco" in low or "tl.co" in low:
                 out["logo"] = "TL.CO"
             elif "no logo" in low:
@@ -218,7 +255,7 @@ def from_choice(options):
                 out["logo"] = "SEIKO"
             else:
                 out["logo"] = _cap(value.replace("'", ""))[:60]
-        elif name in ("color", "colour", "case", "case color", "case colour"):
+        elif field == "caseC":
             out["caseC"] = _case(value) or _cap(value)[:60]
     return out
 
@@ -246,6 +283,8 @@ def from_history(conn, title, before_id=None):
 
 
 # ------------------------------------------------------------------- photo
+_PLAIN_WORDS = re.compile(r"[A-Za-z][A-Za-z ,&\-]{0,58}")
+_LOGO_WORDS = re.compile(r"[A-Za-z0-9][A-Za-z0-9 .'&\-]{0,23}")
 VISION_KEYS = ("case_colour", "case_finish", "strap_type", "strap_colour",
                "dial_colour", "dial_logo", "hands_colour")
 
@@ -285,9 +324,13 @@ def parse_vision(reply):
     if not isinstance(data, dict):
         return {}
 
-    def word(key, limit=60):
+    def word(key, pattern=_PLAIN_WORDS):
+        # Plain colour words only. A photo can come from a customer, and text
+        # in a photo can try to steer the model; anything that is not a few
+        # ordinary words is dropped rather than shown or sent on.
         value = data.get(key)
-        return china_lib._text(value, limit) if isinstance(value, str) else ""
+        value = china_lib._text(value, 60) if isinstance(value, str) else ""
+        return value if pattern.fullmatch(value) else ""
 
     out = {}
     case = word("case_colour")
@@ -305,7 +348,7 @@ def parse_vision(reply):
                      ("hands_colour", "handsColour")):
         if word(src):
             out[dst] = _cap(word(src))
-    logo = word("dial_logo")
+    logo = word("dial_logo", _LOGO_WORDS)
     low = logo.lower().replace(" ", "")
     # Only a name it actually read counts. "No logo" from a photo is as often
     # a small logo it could not make out, and the logo is not one to guess.
@@ -328,14 +371,15 @@ def apply(spec, src, found, source):
     return done
 
 
-def assume(spec, src, steel=False):
+def assume(spec, src, steel=False, skip=()):
     """Last resort, for what no source answered."""
-    if steel and not spec.get("caseC"):
+    if steel and not spec.get("caseC") and "caseC" not in skip:
         spec["caseC"], src["caseC"] = "Silver", "assumed"
     if not spec.get("caseFinish"):
         spec["caseFinish"], src["caseFinish"] = "Plain", "assumed"
     strap = spec.get("strap") or ""
-    if "bracelet" in strap.lower() and not spec.get("strapColour") and spec.get("caseC"):
+    if ("bracelet" in strap.lower() and not spec.get("strapColour")
+            and spec.get("caseC") and "strapColour" not in skip):
         spec["strapColour"], src["strapColour"] = spec["caseC"], "assumed"
 
 
@@ -365,21 +409,34 @@ def second_fill(spec, src, product=None, options=None, vision=None, final=True):
             spec.pop(key)           # an automatic guess; the customer's pick wins
             src.pop(key, None)
     apply(spec, src, choice, "choice")
+    # What the buyer must choose and did not is nobody's to guess: drop any
+    # automatic value already there (an earlier order's, the product name's)
+    # and keep every weaker source away from it. The order form's own field
+    # and a person's pick both stay.
+    unknown = open_choices(product, options)
+    for key in unknown:
+        if spec.get(key) and src.get(key) not in (None, "order", "choice"):
+            spec.pop(key)
+            src.pop(key, None)
+
+    def known(found):
+        return {k: v for k, v in found.items() if k not in unknown}
+
     if product:
-        apply(spec, src, from_listing(product), "listing")
+        apply(spec, src, known(from_listing(product)), "listing")
     if vision:
-        apply(spec, src, vision, "photo")
+        apply(spec, src, known(vision), "photo")
     if final:       # plain inference comes last, after the photo had its say
-        assume(spec, src, steel=bool(product) and steel_listing(product))
+        assume(spec, src, steel=bool(product) and steel_listing(product), skip=unknown)
     return china_lib.clean_spec(spec), {k: v for k, v in src.items() if spec.get(k)}
 
 
 # ----------------------------------------------------------------- shopify
 _ORDER_Q = """query($id:ID!){ order(id:$id){ lineItems(first:30){ nodes{
   title variant{ selectedOptions{ name value } }
-  product{ title tags descriptionHtml } } } } }"""
+  product{ title tags descriptionHtml options{ name values } } } } } }"""
 _PRODUCT_Q = """query($q:String!){ products(first:5, query:$q){ nodes{
-  title tags descriptionHtml } } }"""
+  title tags descriptionHtml options{ name values } } } }"""
 
 
 def lookup(order_row, title, graphql):

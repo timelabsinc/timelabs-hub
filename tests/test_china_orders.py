@@ -412,11 +412,41 @@ class AutofillTests(ChinaCase):
                  '"hands_colour": "", "extra": {"x": 1}}')
         self.assertEqual(china_autofill.parse_vision(reply), {
             "caseC": "Silver", "caseFinish": "Plain", "strap": "Mesh bracelet",
-            "strapColour": "Silver", "dialColour": "Black with <b>gold</b> markers",
-            "logo": "SEIKO"})
+            "strapColour": "Silver", "logo": "SEIKO"})      # the marked-up colour is dropped
         self.assertEqual(china_autofill.parse_vision("I cannot see the image."), {})
         self.assertNotIn("logo", china_autofill.parse_vision('{"dial_logo": "No logo"}'))
         self.assertEqual(china_autofill.parse_vision('{"case_colour": ["x"]}'), {})
+
+    def test_what_the_buyer_must_choose_is_never_guessed(self):
+        """A WhatsApp order logged under the store's product name: the listing
+        sells two sizes, three straps and two logos, and nobody chose. The
+        default photo shows SEIKO on a jubilee, an earlier customer took
+        TL.CO, and none of that is this buyer's answer."""
+        product = dict(LISTING, options=[
+            {"name": "Size (mm)", "values": ["36", "39"]},
+            {"name": "Belt/Strap", "values": ["Jubilee", "Oyster", "Presidential"]},
+            {"name": "Logo", "values": ["SEIKO Logo", "TLCO Logo"]}])
+        photo = {"logo": "SEIKO", "strap": "Jubilee bracelet", "strapColour": "Silver",
+                 "caseC": "Silver", "handsColour": "Silver"}
+        spec, src = china_autofill.second_fill(
+            {"logo": "TL.CO", "size": "36mm", "strap": "Jubilee bracelet"},
+            {"logo": "history", "size": "history", "strap": "title"},
+            product, [], photo)
+        for key in ("size", "strap", "logo", "strapColour"):
+            self.assertNotIn(key, spec)
+        self.assertEqual(sorted(china_lib.missing(spec)),
+                         sorted(["What we are buying", "Size", "Strap", "Strap colour",
+                                 "Dial", "Hands", "Movement"]))
+        self.assertIn("Logo on dial", china_lib.missing(dict(spec, dial="Included")))
+        self.assertEqual((spec["caseC"], spec["family"]), ("Silver", "NH35"))
+        # the same listing with the buyer's own choice is filled as before
+        spec, src = china_autofill.second_fill({}, {}, product, CHOICE, photo)
+        self.assertEqual((spec["size"], spec["strap"], spec["logo"]),
+                         ("36mm", "Oyster bracelet", "TL.CO"))
+        # and a size the order form already holds, or a person picked, stays
+        spec, src = china_autofill.second_fill(
+            {"size": "39mm", "logo": "SEIKO"}, {"size": "order"}, product, [], photo)
+        self.assertEqual((spec["size"], spec["logo"]), ("39mm", "SEIKO"))
 
     def test_a_persons_pick_is_never_overwritten_by_the_background_fill(self):
         cid = china_lib.create_order(self.conn, self.supplier["id"], "staff")
