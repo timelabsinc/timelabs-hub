@@ -1,0 +1,399 @@
+#!/usr/bin/env python3
+"""China supplier orders: the HTTP layer.
+
+agent_chat_server keeps four thin methods that check the caller and hand the
+request here. Two surfaces:
+
+  /china/...        staff, behind the Labs login. The server method has
+                    already required the "orders" tool before calling in.
+  /cn/<token>/...   the supplier's own page. No login: the token is the whole
+                    authorization, nginx blanks X-User-Email on the location,
+                    and nothing here reads an identity header.
+
+The server passes in its own db(), order_event() and hub_event() rather than
+this module importing the server, which would run its migrations on import.
+"""
+import hashlib
+import json
+import os
+import subprocess
+import tempfile
+import threading
+import urllib.parse
+
+import china_lib
+import china_pages
+from china_lib import ChinaError
+
+PUBLIC_BASE = "https://ops.timelabsco.in/cn/"
+EXPORT_PY = "/root/ops-dashboard/venv-imaging/bin/python"
+EXPORT_SCRIPT = "/root/ops-dashboard/china_export.py"
+EXPORT_CACHE = "/root/ops-dashboard/data/china-exports"
+EXPORT_KEEP = 80
+# The supplier's link can ask for exports with no login, and each one starts a
+# process. Two at a time, and identical requests are served from the cache.
+EXPORT_SLOTS = threading.BoundedSemaphore(2)
+MIME = {"xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "pdf": "application/pdf", "png": "image/png",
+        "jpg": "image/jpeg", "webp": "image/webp"}
+_SCHEMA_LOCK = threading.Lock()
+_schema_ready = False
+
+
+# ------------------------------------------------------------------ helpers
+def _conn(db):
+    global _schema_ready
+    conn = db()
+    if not _schema_ready:
+        with _SCHEMA_LOCK:
+            if not _schema_ready:
+                china_lib.ensure_schema(conn)
+                conn.commit()
+                _schema_ready = True
+    return conn
+
+
+def _params(query):
+    return {k: v[0] for k, v in urllib.parse.parse_qs(query or "").items()}
+
+
+def _body(h, limit):
+    length = int(h.headers.get("Content-Length", 0) or 0)
+    if length > limit:
+        raise ChinaError("That is too large to send.", 413)
+    return h.rfile.read(length) if length else b""
+
+
+def _json_body(h):
+    try:
+        data = json.loads(_body(h, 256 * 1024).decode() or "{}")
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise ChinaError("Bad request.")
+    if not isinstance(data, dict):
+        raise ChinaError("Bad request.")
+    return data
+
+
+def _int(value, what="id"):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise ChinaError(f"Missing {what}.")
+
+
+def _send_bytes(h, data, ctype, filename=None, cache="no-store"):
+    h.send_response(200)
+    h.send_header("Content-Type", ctype)
+    h.send_header("Content-Length", str(len(data)))
+    h.send_header("X-Content-Type-Options", "nosniff")
+    h.send_header("Cache-Control", cache)
+    if filename:
+        h.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+    h.end_headers()
+    h.wfile.write(data)
+
+
+def _send_photo(h, order_id, name):
+    path = china_lib.photo_path(order_id, name)
+    if not path or not os.path.isfile(path):
+        h._json(404, {"error": "not found"})
+        return
+    with open(path, "rb") as f:
+        data = f.read()
+    # Names are random and never reused, so a photo can be cached for good.
+    _send_bytes(h, data, MIME[name.rsplit(".", 1)[1]],
+                cache="private, max-age=31536000, immutable")
+
+
+def _export(order, view, prices, fmt):
+    """Path of the finished file for this exact sheet. Built once per content:
+    the cache key is the sheet itself, so an unchanged order costs nothing."""
+    if fmt not in ("xlsx", "pdf", "png"):
+        raise ChinaError("Unknown file type.", 404)
+    model = china_lib.sheet(order, view, prices=prices)
+    model["photo_dir"] = china_lib.photo_dir(order["id"])
+    blob = json.dumps(model, sort_keys=True)
+    key = hashlib.sha256((fmt + blob).encode()).hexdigest()[:32]
+    os.makedirs(EXPORT_CACHE, exist_ok=True)
+    out = os.path.join(EXPORT_CACHE, f"{key}.{fmt}")
+    if os.path.isfile(out):
+        return out, model
+    if not EXPORT_SLOTS.acquire(timeout=25):
+        raise ChinaError("Busy making another file. Try again in a moment.", 429)
+    try:
+        with tempfile.TemporaryDirectory(dir=EXPORT_CACHE) as tmp:
+            src = os.path.join(tmp, "sheet.json")
+            dst = os.path.join(tmp, f"out.{fmt}")
+            with open(src, "w") as f:
+                f.write(blob)
+            done = subprocess.run([EXPORT_PY, EXPORT_SCRIPT, src, dst, fmt],
+                                  capture_output=True, text=True, timeout=90)
+            if done.returncode != 0 or not os.path.isfile(dst):
+                print(f"[china] export failed: {done.stderr[-400:]}", flush=True)
+                raise ChinaError("The file could not be made. Try again.", 500)
+            os.replace(dst, out)
+    except subprocess.TimeoutExpired:
+        raise ChinaError("The file took too long to make. Try again.", 504)
+    finally:
+        EXPORT_SLOTS.release()
+    files = sorted((os.path.join(EXPORT_CACHE, n) for n in os.listdir(EXPORT_CACHE)
+                    if os.path.isfile(os.path.join(EXPORT_CACHE, n))),
+                   key=os.path.getmtime)
+    for stale in files[:-EXPORT_KEEP]:
+        try:
+            os.remove(stale)
+        except OSError:
+            pass
+    return out, model
+
+
+def _send_export(h, order, view, prices, fmt):
+    path, model = _export(order, view, prices, fmt)
+    with open(path, "rb") as f:
+        data = f.read()
+    tail = "-sheet" if view == "her" else ""
+    _send_bytes(h, data, MIME[fmt], f"{model['code']}-v{model['version']}{tail}.{fmt}")
+
+
+def _fail(h, error):
+    h._json(error.status, {"error": str(error)})
+
+
+# -------------------------------------------------------------------- staff
+def _link(supplier):
+    return PUBLIC_BASE + supplier["token"]
+
+
+def staff_get(h, path, query, *, db, admin):
+    p = _params(query)
+    conn = _conn(db)
+    try:
+        if path == "/china/list":
+            supplier = china_lib.default_supplier(conn)
+            h._json(200, {"orders": china_lib.list_orders(conn), "link": _link(supplier),
+                          "supplier": supplier["name"], "fields": china_lib.FIELDS,
+                          "admin": bool(admin)})
+        elif path == "/china/order":
+            h._json(200, china_lib.staff_order(conn, _int(p.get("id")), admin=admin))
+        elif path == "/china/candidates":
+            h._json(200, {"orders": china_lib.candidates(conn)})
+        elif path == "/china/routed":
+            h._json(200, {"routed": {str(k): v for k, v in
+                                     china_lib.routed_orders(conn).items()}})
+        elif path == "/china/photo":
+            _send_photo(h, _int(p.get("order")), p.get("name"))
+        elif path == "/china/export":
+            order = china_lib._order(conn, _int(p.get("id")))
+            if not order["version"]:
+                raise ChinaError("Send the order first.", 409)
+            view = "her" if p.get("view") == "her" else "sent"
+            _send_export(h, order, view, bool(admin), p.get("fmt"))
+        else:
+            h._json(404, {"error": "not found"})
+    except ChinaError as e:
+        _fail(h, e)
+    finally:
+        conn.close()
+
+
+def _move_orders(conn, ids, frm, to, detail, actor, order_event):
+    """Move our own orders with a China order, never past where staff put
+    them: only a row still in one of `frm` moves."""
+    moved = 0
+    marks = ",".join("?" * len(frm))
+    for oid in ids:
+        cur = conn.execute(
+            f"UPDATE orders SET status=? WHERE id=? AND status IN ({marks}) "
+            "AND COALESCE(supplier_visible,0)=0", (to, oid, *frm))
+        if cur.rowcount:
+            order_event(conn, oid, "status", detail, actor)
+            moved += 1
+    return moved
+
+
+def staff_post(h, path, query, *, db, actor, admin, order_event, hub_event):
+    conn = _conn(db)
+    try:
+        if path == "/china/line/photo":
+            line = _int(_params(query).get("line"), "line")
+            data = _body(h, china_lib.MAX_PHOTO_BYTES)
+            oid = china_lib.add_line_photo(conn, line, data)
+            h._json(200, china_lib.staff_order(conn, oid, admin=admin))
+            return
+        p = _json_body(h)
+        if path == "/china/create":
+            supplier = china_lib.default_supplier(conn)
+            oid = china_lib.create_order(conn, supplier["id"], actor)
+            skipped = []
+            for source in (p.get("order_ids") or [])[:60]:
+                try:
+                    china_lib.add_order_line(conn, oid, _int(source))
+                except ChinaError as e:
+                    skipped.append(str(e))
+            hub_event("china_order_created", f"{china_lib.code(oid)} started", actor,
+                      app="orders")
+            h._json(200, {"id": oid, "skipped": skipped})
+        elif path == "/china/line/add":
+            oid, skipped = _int(p.get("id")), []
+            if p.get("title") is not None:
+                china_lib.add_stock_line(conn, oid, p.get("title"))
+            for source in (p.get("order_ids") or [])[:60]:
+                try:
+                    china_lib.add_order_line(conn, oid, _int(source))
+                except ChinaError as e:
+                    skipped.append(str(e))
+            out = china_lib.staff_order(conn, oid, admin=admin)
+            out["skipped"] = skipped
+            h._json(200, out)
+        elif path == "/china/line/update":
+            spec = p.get("spec") if isinstance(p.get("spec"), dict) else {}
+            oid = china_lib.update_line(conn, _int(p.get("line"), "line"), spec,
+                                        qty=p.get("qty"), title=p.get("title"))
+            h._json(200, china_lib.staff_order(conn, oid, admin=admin))
+        elif path == "/china/line/remove":
+            oid = china_lib.remove_line(conn, _int(p.get("line"), "line"))
+            h._json(200, china_lib.staff_order(conn, oid, admin=admin))
+        elif path == "/china/line/photo/remove":
+            oid = china_lib.remove_line_photo(conn, _int(p.get("line"), "line"),
+                                              str(p.get("name") or ""))
+            h._json(200, china_lib.staff_order(conn, oid, admin=admin))
+        elif path == "/china/send":
+            oid = _int(p.get("id"))
+            out = china_lib.send(conn, oid, actor)      # leaves the transaction open
+            code = out["code"]
+            _move_orders(conn, out["linked"], ("pending",), "ordered",
+                         f"ordered from the China supplier on {code}", actor, order_event)
+            _move_orders(conn, out["unlinked"], ("ordered",), "pending",
+                         f"taken off China order {code}", actor, order_event)
+            conn.commit()
+            hub_event("china_order_sent",
+                      f"{code} version {out['version']} sent to the China supplier",
+                      actor, app="orders")
+            h._json(200, china_lib.staff_order(conn, oid, admin=admin))
+        elif path == "/china/status":
+            oid, target = _int(p.get("id")), str(p.get("to") or "")
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                out = china_lib.set_status(conn, oid, target)
+                code = out["code"]
+                if target == "shipped":
+                    _move_orders(conn, out["linked"], ("ordered",), "shipped",
+                                 f"shipped from China on {code}", actor, order_event)
+                elif target == "received":
+                    _move_orders(conn, out["linked"], ("ordered", "shipped"), "received",
+                                 f"received from China on {code}", actor, order_event)
+                else:
+                    _move_orders(conn, out["linked"], ("ordered",), "pending",
+                                 f"China order {code} cancelled", actor, order_event)
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            hub_event("china_order_status", f"{code} marked {target}", actor, app="orders")
+            h._json(200, china_lib.staff_order(conn, oid, admin=admin))
+        elif path == "/china/delete":
+            china_lib.delete_draft(conn, _int(p.get("id")))
+            h._json(200, {"ok": True})
+        elif path == "/china/link/reset":
+            if not admin:
+                raise ChinaError("Only an admin can replace the supplier's link.", 403)
+            supplier = china_lib.default_supplier(conn)
+            token = china_lib.reset_token(conn, supplier["id"])
+            hub_event("china_link_reset", "China supplier link replaced", actor,
+                      app="orders")
+            h._json(200, {"link": PUBLIC_BASE + token})
+        elif path == "/china/supplier/rename":
+            supplier = china_lib.default_supplier(conn)
+            h._json(200, {"supplier": china_lib.rename_supplier(
+                conn, supplier["id"], p.get("name"))})
+        else:
+            h._json(404, {"error": "not found"})
+    except ChinaError as e:
+        _fail(h, e)
+    finally:
+        conn.close()
+
+
+# ------------------------------------------------------------------- public
+def _public_parts(path):
+    parts = [x for x in path.split("/") if x]      # ["cn", token, ...]
+    return (parts[1] if len(parts) > 1 else ""), parts[2:]
+
+
+def public_get(h, path, query, *, db):
+    token, rest = _public_parts(path)
+    conn = _conn(db)
+    try:
+        supplier = china_lib.supplier_by_token(conn, token)
+        if not supplier:
+            if rest:
+                h._json(404, {"error": "This link is not active."})
+            else:
+                h._send_document(404, china_pages.closed_page())
+            return
+        if not rest:
+            h._send_document(200, china_pages.public_page())
+        elif rest == ["data"]:
+            h._json(200, {"supplier": supplier["name"],
+                          "orders": china_lib.public_orders(conn, supplier["id"])})
+        elif len(rest) == 3 and rest[0] == "photo":
+            order = china_lib.owned_order(conn, supplier["id"], rest[1])
+            if not order or rest[2] not in china_lib.public_photo_names(order):
+                h._json(404, {"error": "not found"})
+                return
+            _send_photo(h, order["id"], rest[2])
+        elif len(rest) == 2 and rest[0] == "export" and "." in rest[1]:
+            order_code, fmt = rest[1].rsplit(".", 1)
+            order = china_lib.owned_order(conn, supplier["id"], order_code)
+            if not order:
+                h._json(404, {"error": "not found"})
+                return
+            _send_export(h, order, "her", True, fmt)
+        else:
+            h._json(404, {"error": "not found"})
+    except ChinaError as e:
+        _fail(h, e)
+    finally:
+        conn.close()
+
+
+def public_post(h, path, query, *, db, hub_event):
+    token, rest = _public_parts(path)
+    conn = _conn(db)
+    try:
+        supplier = china_lib.supplier_by_token(conn, token)
+        if not supplier:
+            h._json(404, {"error": "This link is not active."})
+            return
+        if rest == ["photo"]:
+            p = _params(query)
+            data = _body(h, china_lib.MAX_PHOTO_BYTES)
+            order = china_lib.owned_order(conn, supplier["id"], p.get("code"))
+            if not order:
+                raise ChinaError("No such order.", 404)
+            line = p.get("line") or "0"
+            china_lib.add_her_photo(conn, order["id"],
+                                    _int(line, "line") if line != "0" else None, data)
+        else:
+            p = _json_body(h)
+            order = china_lib.owned_order(conn, supplier["id"], p.get("code"))
+            if not order:
+                raise ChinaError("No such order.", 404)
+            if rest == ["save"]:
+                china_lib.save_her(conn, order["id"], p.get("her"))
+            elif rest == ["photo", "remove"]:
+                china_lib.remove_her_photo(conn, order["id"], str(p.get("name") or ""))
+            elif rest == ["shipped"]:
+                china_lib.her_shipped(conn, order["id"], p.get("tracking"))
+                hub_event("china_shipped_reported",
+                          f"{china_lib.code(order['id'])}: the supplier says it has shipped",
+                          "china-supplier", app="orders")
+            else:
+                h._json(404, {"error": "not found"})
+                return
+        fresh = china_lib.owned_order(conn, supplier["id"], china_lib.code(order["id"]))
+        h._json(200, {"order": china_lib.sheet(fresh, "her")})
+    except ChinaError as e:
+        _fail(h, e)
+    finally:
+        conn.close()
