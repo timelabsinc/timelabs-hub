@@ -228,8 +228,10 @@ def sheet_row(sheet_id):
 
 
 # ----------------------------------------------------------------- pictures
-def _img(*args, timeout=180):
-    """Run one colourways_img.py command and return its JSON answer."""
+def _img(*args, timeout=180, soft=False):
+    """Run one colourways_img.py command and return its JSON answer. With
+    soft, an answer that is only an error comes back to the caller, which
+    knows what that error means; otherwise it is a picture that would not open."""
     try:
         proc = subprocess.run([IMAGING_PY, IMG_SCRIPT, *map(str, args)],
                               capture_output=True, text=True, timeout=timeout)
@@ -239,7 +241,7 @@ def _img(*args, timeout=180):
         data = json.loads((proc.stdout or "").strip().splitlines()[-1])
     except (IndexError, json.JSONDecodeError):
         raise ColourwayError("The picture step failed. Try again.", 500)
-    if proc.returncode != 0 or (isinstance(data, dict) and data.get("error")
+    if proc.returncode != 0 or (not soft and isinstance(data, dict) and data.get("error")
                                 and len(data) == 1):
         raise ColourwayError("That picture could not be read. Try another photo.")
     return data
@@ -354,7 +356,7 @@ def tap_sheet(sheet_id, fx, fy):
             return sheet_public(row), d["n"]
     n = 1 + max([d["n"] for d in dials] or [0])
     folder = sheet_dir(sheet_id)
-    found = _img("tap", os.path.join(folder, "sheet.jpg"), fx, fy, folder, n)
+    found = _img("tap", os.path.join(folder, "sheet.jpg"), fx, fy, folder, n, soft=True)
     if not found.get("dial"):
         raise ColourwayError("Could not find a dial there. Tap the middle of the dial.")
     dials.append(found["dial"])
