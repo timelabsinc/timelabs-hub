@@ -496,7 +496,14 @@ def _keep_parts(B, A, cx, cy, R, strong=70.0):
     disc_area = float(inside.sum())
     if disc_area < 400:
         return A, {"used": False}
-    s_old, s_new = _surface(b, inside, R), _surface(a, inside, R)
+    s_old = _surface(b, inside, R)
+    Lb, Ls = b.mean(-1), s_old.mean(-1)
+    if float(np.median(Ls[inside])) >= 110:
+        # Tuned on dark dials only. On a light dial the hands' shadows are
+        # darker than the dial, like its print, and nothing here tells them
+        # apart yet, so the model's own print is used until that is tested.
+        return A, {"used": False, "why": "light dial"}
+    s_new = _surface(a, inside, R)
     d_old, d_new = _stand_out(b, s_old), _stand_out(a, s_new)
     k = max(3, int(round(R / 40)) | 1)
     near_old = ndi.maximum_filter(d_old, size=k)
@@ -510,10 +517,8 @@ def _keep_parts(B, A, cx, cy, R, strong=70.0):
     # On a dark dial the parts are the light things (steel, white print) and
     # the dark ones they enclose (the date numeral). Anything else darker than
     # the dial is shadow, and the model drew its own for its own hands.
-    Lb, Ls = b.mean(-1), s_old.mean(-1)
-    if float(np.median(Ls[inside])) < 110:
-        light = M & (Lb >= Ls)
-        M = light | (M & ndi.binary_fill_holes(light))
+    light = M & (Lb >= Ls)
+    M = light | (M & ndi.binary_fill_holes(light))
     lab, count = ndi.label(M)
     sizes = ndi.sum(M, lab, range(1, count + 1)) if count else []
     keep = np.zeros_like(M)

@@ -164,6 +164,24 @@ class PictureTests(unittest.TestCase):
         out["invented_px"] = res[476, 526].tolist()
         out["outside_max_diff"] = int(abs(res[:200] - org[:200]).max())
         out["case_max_diff"] = int(abs(res[480, 215:265] - org[480, 215:265]).max())
+        # a white dial: the parts step stays off there until it is tested
+        light = Image.new("RGB", (900, 975), (248, 249, 244))
+        dl = ImageDraw.Draw(light)
+        dl.rectangle([380, 0, 520, 975], fill=(170, 170, 172))
+        dl.ellipse([200, 230, 700, 730], fill=(150, 150, 155))
+        dl.ellipse([280, 310, 620, 650], fill=(236, 236, 232))
+        dl.rectangle([444, 330, 456, 380], fill=(30, 30, 30))
+        light.save(sys.argv[1] + "/light.jpg", quality=95)
+        lans = light.copy()
+        dla = ImageDraw.Draw(lans)
+        dla.ellipse([280, 310, 620, 650], fill=(30, 60, 160))
+        dla.rectangle([444, 330, 456, 380], fill=(230, 230, 230))
+        lframe = C.head_frame(C._open(sys.argv[1] + "/light.jpg")) or C.full_frame(light)
+        C.frame_pixels(lans, lframe).resize((1024, 1024)).save(sys.argv[1] + "/lanswer.png")
+        out["light"] = C.finish(C._open(sys.argv[1] + "/light.jpg"), lframe,
+                                C._open(sys.argv[1] + "/lanswer.png"), "dial", sys.argv[1] + "/lout.jpg")
+        lres = np.asarray(Image.open(sys.argv[1] + "/lout.jpg").convert("RGB")).astype(int)
+        out["light_dial_px"] = lres[480, 330].tolist()
         # a dial sheet: three dials on a carpet-grey table
         sheet = Image.new("RGB", (1200, 800), (163, 162, 152))
         sd = ImageDraw.Draw(sheet)
@@ -223,6 +241,14 @@ class PictureTests(unittest.TestCase):
         r, g, b = self.out["invented_px"]
         self.assertGreater(b, 150)
         self.assertLess(g, 100)
+
+    def test_light_dial_keeps_the_models_print(self):
+        rep = self.out["light"]
+        self.assertTrue(rep["ok"], rep)
+        self.assertEqual(rep["parts"], {"used": False, "why": "light dial"})
+        r, g, b = self.out["light_dial_px"]
+        self.assertGreater(b, 120)
+        self.assertLess(r, 80)                                  # blue now, not white
 
     def test_sheet_dials(self):
         self.assertEqual(len(self.out["dials"]), 3)
