@@ -259,5 +259,220 @@ class PictureTests(unittest.TestCase):
         self.assertEqual(self.out["names"], ["Purple", "Red", "Black"])
 
 
+@unittest.skipUnless(os.path.exists(IMAGING_PY), "venv-imaging is not installed")
+class CodeSwapTests(unittest.TestCase):
+    """The dial swap done in code, on synthetic photos: a navy dial with steel
+    index bars and hands, and a sheet with one loose purple dial on a table."""
+
+    SCRIPT = textwrap.dedent('''
+        import json, os, sys
+        import numpy as np
+        from PIL import Image, ImageDraw
+        sys.path.insert(0, "/root/ops-dashboard")
+        import colourways_swap as SW
+        tmp = sys.argv[1]
+        out = {}
+        def watch(dial, steel, path):
+            im = Image.new("RGB", (900, 975), (248, 249, 244))
+            d = ImageDraw.Draw(im)
+            d.rectangle([380, 0, 520, 975], fill=(170, 170, 172))     # bracelet
+            d.ellipse([170, 200, 730, 760], fill=(150, 150, 155))     # case
+            d.ellipse([200, 230, 700, 730], fill=dial)                # dial, r 250 at (450, 480)
+            for k in range(12):                                       # index bars
+                a = k * np.pi / 6
+                pts = []
+                for (r, w) in ((170, 9), (230, 9), (230, -9), (170, -9)):
+                    x = 450 + r * np.sin(a) + w * np.cos(a)
+                    y = 480 - r * np.cos(a) + w * np.sin(a)
+                    pts.append((x, y))
+                d.polygon(pts, fill=steel)
+            d.line([(450, 480), (450, 330)], fill=steel, width=14)    # hour hand
+            d.line([(450, 480), (590, 560)], fill=steel, width=10)    # minute hand
+            d.ellipse([435, 465, 465, 495], fill=steel)
+            im.save(path, quality=95)
+        watch((22, 34, 92), (236, 236, 238), os.path.join(tmp, "navy.jpg"))
+        watch((236, 236, 232), (206, 206, 206), os.path.join(tmp, "white.jpg"))
+        sheet = Image.new("RGB", (800, 800), (128, 126, 122))          # a grey table
+        ImageDraw.Draw(sheet).ellipse([200, 200, 600, 600], fill=(118, 62, 196))
+        sheet.save(os.path.join(tmp, "sheet.jpg"), quality=95)
+        dial = {"fx": 0.5, "fy": 0.5, "fr": 0.25}
+        res = os.path.join(tmp, "out.jpg")
+        out["navy"] = SW.swap(os.path.join(tmp, "navy.jpg"), os.path.join(tmp, "sheet.jpg"), dial, res)
+        if out["navy"].get("ok"):
+            a = np.asarray(Image.open(res).convert("RGB")).astype(int)
+            o = np.asarray(Image.open(os.path.join(tmp, "navy.jpg")).convert("RGB")).astype(int)
+            out["dial_px"] = a[480 - 100, 450 + 100 - 40].tolist()       # plain dial, between bars
+            out["bar_px"] = a[480 - 200, 450].tolist()                   # the 12 o'clock bar
+            out["backdrop_max_diff"] = int(np.abs(a[:150, :] - o[:150, :]).max())
+        out["white"] = SW.swap(os.path.join(tmp, "white.jpg"), os.path.join(tmp, "sheet.jpg"), dial,
+                               os.path.join(tmp, "out2.jpg"))
+        out["white_written"] = os.path.exists(os.path.join(tmp, "out2.jpg"))
+        out["nowatch"] = SW.swap(os.path.join(tmp, "sheet.jpg"), os.path.join(tmp, "sheet.jpg"), dial,
+                                 os.path.join(tmp, "out3.jpg"))
+        print(json.dumps(out))
+    ''')
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        script = os.path.join(cls.tmp.name, "probe.py")
+        with open(script, "w") as fh:
+            fh.write(cls.SCRIPT)
+        proc = subprocess.run([IMAGING_PY, script, cls.tmp.name],
+                              capture_output=True, text=True, timeout=300)
+        if proc.returncode != 0:
+            raise AssertionError(proc.stderr[-2000:])
+        cls.out = json.loads(proc.stdout.strip().splitlines()[-1])
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_dial_takes_the_loose_dials_colour(self):
+        rep = self.out["navy"]
+        self.assertTrue(rep.get("ok"), rep)
+        r, g, b = self.out["dial_px"]
+        self.assertGreater(r, 80)                        # purple now, not navy
+        self.assertGreater(b, 150)
+        self.assertLess(g, 100)
+
+    def test_steel_and_everything_outside_stay(self):
+        rep = self.out["navy"]
+        self.assertEqual(rep["outside_changed_px"], 0)   # before the JPEG save
+        self.assertGreaterEqual(rep["parts_kept_pct"], 95)
+        self.assertGreater(min(self.out["bar_px"]), 200)
+        self.assertLessEqual(self.out["backdrop_max_diff"], 6)   # JPEG save only
+
+    def test_a_light_dial_is_refused_in_words(self):
+        rep = self.out["white"]
+        self.assertFalse(rep["ok"])
+        self.assertEqual(rep["refused"], "no_parts")
+        self.assertIn("hands and markers", rep["why"])
+        self.assertFalse(self.out["white_written"])
+
+    def test_no_watch_no_picture(self):
+        rep = self.out["nowatch"]
+        self.assertFalse(rep["ok"])
+        self.assertIn(rep["refused"], ("no_dial", "no_parts"))
+
+
+class QueueTests(unittest.TestCase):
+    """The batch queue on a throwaway database: one row per picture, oldest
+    first, nothing written when a batch is refused, and a restart that only
+    re-queues what costs nothing to make again."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.saved = (L.DB, L.ROOT, L._schema_ready, L._kick)
+        L.DB = os.path.join(self.tmp.name, "t.db")
+        L.ROOT = os.path.join(self.tmp.name, "cw")
+        L._schema_ready = False
+        L._kick = lambda: None                            # no worker in tests
+
+    def tearDown(self):
+        L.DB, L.ROOT, L._schema_ready, L._kick = self.saved
+        self.tmp.cleanup()
+
+    def _job(self, status="queued", code=True):
+        conn = L.db()
+        try:
+            jid = conn.execute("INSERT INTO colourways (mode, base_kind, status) VALUES ('dial','upload',?)",
+                               (status,)).lastrowid
+            conn.commit()
+        finally:
+            conn.close()
+        os.makedirs(L.job_dir(jid), exist_ok=True)
+        if code:
+            with open(os.path.join(L.job_dir(jid), "dial.json"), "w") as fh:
+                fh.write("{}")
+        return jid
+
+    def test_oldest_first_and_only_once(self):
+        a, b = self._job(), self._job()
+        self.assertEqual(L._claim_next(), a)
+        self.assertEqual(L.job_row(a)["status"], "working")
+        self.assertEqual(L._claim_next(), b)
+        self.assertIsNone(L._claim_next())
+
+    def test_a_queued_one_can_be_taken_out_but_not_a_working_one(self):
+        q, w = self._job(), self._job("working")
+        L.discard(q)
+        self.assertIsNone(L.job_row(q))
+        with self.assertRaises(L.ColourwayError):
+            L.discard(w)
+        self.assertIsNotNone(L.job_row(w))
+
+    def test_restart_requeues_code_and_fails_engine_pictures(self):
+        code, engine = self._job("working"), self._job("working", code=False)
+        L.recover_stuck()
+        self.assertEqual(L.job_row(code)["status"], "queued")
+        self.assertEqual(L.job_row(engine)["status"], "failed")
+
+    def test_too_many_is_refused_before_anything_is_written(self):
+        conn = L.db()
+        try:
+            sid = conn.execute("INSERT INTO colourway_sheets (dials) VALUES (?)",
+                               (json.dumps([{"n": i, "file": f"dial-{i}.jpg", "colour": "Red"}
+                                            for i in range(1, 7)]),)).lastrowid
+            conn.commit()
+        finally:
+            conn.close()
+        spec = {"mode": "dial", "bases": [{"upload": "x"}] * 5,
+                "dials": [{"sheet_id": sid, "n": n} for n in range(1, 6)]}
+        with self.assertRaises(L.ColourwayError) as ctx:
+            L.start_batch(spec, "test")
+        self.assertIn("25 pictures", str(ctx.exception))
+        conn = L.db()
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM colourways").fetchone()[0], 0)
+        finally:
+            conn.close()
+
+    def _old_dial_job(self, crop):
+        jid = self._job("made", code=False)
+        for name, data in (("base.jpg", b"base"), ("look.jpg", crop)):
+            with open(os.path.join(L.job_dir(jid), name), "wb") as fh:
+                fh.write(data)
+        return jid
+
+    def _sheet(self, crop):
+        conn = L.db()
+        try:
+            sid = conn.execute("INSERT INTO colourway_sheets (dials) VALUES (?)", (json.dumps(
+                [{"n": 1, "file": "dial-1.jpg", "colour": "Purple", "fx": 0.2, "fy": 0.3, "fr": 0.1}]),)).lastrowid
+            conn.commit()
+        finally:
+            conn.close()
+        os.makedirs(L.sheet_dir(sid), exist_ok=True)
+        for name, data in (("dial-1.jpg", crop), ("sheet.jpg", b"sheet")):
+            with open(os.path.join(L.sheet_dir(sid), name), "wb") as fh:
+                fh.write(data)
+        return sid
+
+    def test_an_old_dial_job_is_found_again_and_made_in_code(self):
+        sid = self._sheet(b"the purple dial")
+        jid = self._old_dial_job(b"the purple dial")
+        L.retry_job(jid, None, "test")
+        self.assertEqual(L.job_row(jid)["status"], "queued")
+        with open(os.path.join(L.job_dir(jid), "dial.json")) as fh:
+            self.assertEqual(json.load(fh)["sheet_id"], sid)
+
+    def test_an_old_dial_job_whose_dial_is_gone_is_refused_and_left_alone(self):
+        self._sheet(b"another dial")
+        jid = self._old_dial_job(b"the purple dial")
+        with self.assertRaises(L.ColourwayError) as ctx:
+            L.retry_job(jid, None, "test")
+        self.assertIn("Pick the watch and the dial again", str(ctx.exception))
+        self.assertEqual(L.job_row(jid)["status"], "made")
+        self.assertFalse(os.path.exists(os.path.join(L.job_dir(jid), "dial.json")))
+
+    def test_a_missing_dial_or_watch_is_refused(self):
+        with self.assertRaises(L.ColourwayError):
+            L.start_batch({"mode": "dial", "bases": [], "dials": []}, "test")
+        with self.assertRaises(L.ColourwayError):
+            L.start_batch({"mode": "dial", "bases": [{"upload": "x"}],
+                           "dials": [{"sheet_id": 99, "n": 1}]}, "test")
+
+
 if __name__ == "__main__":
     unittest.main()

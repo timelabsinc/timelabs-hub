@@ -114,8 +114,10 @@ def post(h, path, actor, admin, hub_event=None):
             h._json(200, {"sheet": sheet, "n": n})
             return
         if path == "/colourways/make":
-            jid = L.start_job(data, actor)
-            h._json(200, {"job": L.job_public(L.job_row(jid))})
+            # several watches x several dials: one job each, queued
+            ids = L.start_batch(data, actor) if "bases" in data else [L.start_job(data, actor)]
+            jobs = [L.job_public(L.job_row(i)) for i in ids]
+            h._json(200, {"job": jobs[0], "jobs": jobs})
             return
         if path == "/colourways/retry":
             note = data.get("note") if "note" in data else None

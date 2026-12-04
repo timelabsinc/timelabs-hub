@@ -10,7 +10,10 @@ calls this file as a subprocess and reads one JSON object back from stdout.
   finish <base> <frame> <answer> <dial|look> <out.jpg>
                                         put the model's answer back into the
                                         original photo, changed part only
-  tidy   <in> <out.jpg>                 an upload, upright and a sane size
+  swap   <base> <sheet> <dial-json> <out.jpg>
+                                        the dial swap done in code, no image
+                                        model (colourways_swap.py)
+  tidy   <in> <out.jpg>                 an upload, upright, sRGB, a sane size
   thumb  <in> <out.jpg> <px>
 
 Why the answer is pasted back rather than used whole: an image model redraws
@@ -47,6 +50,25 @@ def _open(path):
         flat.paste(im, (0, 0), im)
         return flat
     return im.convert("RGB")
+
+
+def _to_srgb(src, im):
+    """A photo carrying a colour profile other than sRGB (a phone's Display
+    P3, say) converted to sRGB. Saving drops the profile, and the colour maths
+    here reads every pixel as sRGB, so without this a P3 photo of a dial would
+    come out less saturated than it is."""
+    icc = src.info.get("icc_profile")
+    if not icc:
+        return im
+    try:
+        import io
+        from PIL import ImageCms
+        prof = ImageCms.ImageCmsProfile(io.BytesIO(icc))
+        if "srgb" in ImageCms.getProfileDescription(prof).lower().replace(" ", ""):
+            return im
+        return ImageCms.profileToProfile(im, prof, ImageCms.createProfile("sRGB"), outputMode="RGB")
+    except Exception:
+        return im
 
 
 def _save_jpeg(im, path, quality=95, icc=None):
@@ -690,8 +712,11 @@ def main(argv):
         icc = src.info.get("icc_profile")
         base = _open(argv[2])
         return finish(base, json.loads(argv[3]), _open(argv[4]), argv[5], argv[6], icc)
+    if cmd == "swap":
+        import colourways_swap
+        return colourways_swap.swap(argv[2], argv[3], json.loads(argv[4]), argv[5])
     if cmd == "tidy":
-        im = _open(argv[2])
+        im = _to_srgb(Image.open(argv[2]), _open(argv[2]))
         im.thumbnail((2400, 2400), Image.LANCZOS)
         _save_jpeg(im, argv[3], 93)
         return {"size": list(im.size)}

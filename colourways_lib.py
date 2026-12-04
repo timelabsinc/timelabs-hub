@@ -8,6 +8,11 @@ One job is one new colourway of a watch we already sell:
   a picture  the base photo with that look applied (colourways_img.py)
   a listing  a copy of the base listing with the colour words changed
 
+A dial from a dial sheet is put on in code (colourways_swap.py, no image
+model, a few seconds); a reference watch still needs an image engine. Several
+watches times several dials make one picture each: every picture is its own
+job, queued, and one worker makes them in turn.
+
 Imported by agent_chat_server, which runs on system Python: stdlib only here.
 Anything that needs Pillow goes through colourways_img.py as a subprocess.
 
@@ -53,7 +58,8 @@ JOB_FILES = {"base.jpg", "look.jpg", "result.jpg", "thumb.jpg",
 KLEIN_HOST = "https://prithivmlmods-flux-2-klein-edit-ultra-fast.hf.space"
 KLEIN_LABEL = "FLUX.2 Klein"
 
-JOB_SLOT = threading.BoundedSemaphore(1)
+JOB_SLOT = threading.BoundedSemaphore(1)     # held by the one worker
+MAX_BATCH = 24                                # pictures asked for at once
 PUBLISH_LOCK = threading.Lock()
 _SCHEMA_LOCK = threading.Lock()
 _schema_ready = False
@@ -166,6 +172,7 @@ def job_public(row):
         "has_tlco", "tlco_error", "product_handle", "product_status",
         "published_at")}
     out["files"] = files
+    out["maker"] = "code" if os.path.exists(os.path.join(job_dir(jid), "dial.json")) else "engine"
     try:
         out["info"] = json.loads(row.get("info") or "{}")
     except json.JSONDecodeError:
@@ -181,7 +188,7 @@ def job_public(row):
     return out
 
 
-def recent_jobs(limit=24):
+def recent_jobs(limit=60):
     conn = db()
     try:
         rows = conn.execute(
@@ -848,83 +855,228 @@ def product_photos(p):
 
 
 # --------------------------------------------------------------------- jobs
-def start_job(spec, actor):
-    """Record a job, save its inputs and start the picture in the background."""
-    mode = "look" if spec.get("mode") == "look" else "dial"
-    colour = re.sub(r"\s+", " ", str(spec.get("colour") or "")).strip()[:40]
-    note = re.sub(r"\s+", " ", str(spec.get("note") or "")).strip()[:300]
-    base = spec.get("base") or {}
-    look = spec.get("look") or {}
+def _clean_colour(text):
+    return re.sub(r"\s+", " ", str(text or "")).strip()[:40]
 
-    base_product = copy_product = None
-    if base.get("product_id"):
-        base_product = product(base["product_id"])
-        copy_product = base_product
-    elif not base.get("upload"):
-        raise ColourwayError("Pick a watch first.")
-    if spec.get("copy_from"):
-        copy_product = product(spec["copy_from"])
 
-    if mode == "dial":
-        row = sheet_row(look.get("sheet_id") or 0) if look.get("sheet_id") else None
-        dial = None
-        if row:
-            dial = next((d for d in json.loads(row["dials"] or "[]")
-                         if str(d["n"]) == str(look.get("n"))), None)
-        if not dial:
-            raise ColourwayError("Pick a dial first.")
-        look_src = os.path.join(sheet_dir(row["id"]), dial["file"])
-        colour = colour or dial.get("colour") or ""
-    elif not look.get("upload"):
-        raise ColourwayError("Add a reference photo first.")
+def _dial_choice(choice):
+    """A {sheet_id, n, colour} from the page: the sheet's record of that dial
+    and where its files are."""
+    row = sheet_row(choice.get("sheet_id") or 0) if choice.get("sheet_id") else None
+    dial = None
+    if row:
+        dial = next((d for d in json.loads(row["dials"] or "[]")
+                     if str(d["n"]) == str(choice.get("n"))), None)
+    if not dial:
+        raise ColourwayError("Pick a dial first.")
+    return row, dial
 
-    if not JOB_SLOT.acquire(blocking=False):
-        raise ColourwayError("A picture is already being made. Give it a moment.", 409)
+
+def _remember_colour(sheet_id, n, colour):
+    """A colour name typed for a dial is kept on the sheet for next time."""
+    conn = db()
     try:
-        conn = db()
-        try:
-            cur = conn.execute(
-                "INSERT INTO colourways (created_by, mode, colour, note, base_kind, "
-                "base_product_id, base_title, copy_product_id, copy_title, status, step) "
-                "VALUES (?,?,?,?,?,?,?,?,?,'working','Getting the photos ready')",
-                (actor, mode, colour, note, "product" if base_product else "upload",
-                 (base_product or {}).get("id"),
-                 (base_product or {}).get("title") or "Uploaded photo",
-                 (copy_product or {}).get("id"), (copy_product or {}).get("title")))
-            conn.commit()
-            jid = cur.lastrowid
-        finally:
-            conn.close()
-        folder = job_dir(jid)
-        os.makedirs(folder, exist_ok=True)
-        tlco = None
-        try:
-            if base_product:
-                photos = product_photos(base_product)
+        row = conn.execute("SELECT dials FROM colourway_sheets WHERE id=?", (int(sheet_id),)).fetchone()
+        if not row:
+            return
+        dials = json.loads(row["dials"] or "[]")
+        for d in dials:
+            if str(d["n"]) == str(n) and colour and d.get("colour") != colour:
+                d["colour"] = colour
+                conn.execute("UPDATE colourway_sheets SET dials=? WHERE id=?",
+                             (json.dumps(dials), int(sheet_id)))
+                conn.commit()
+    finally:
+        conn.close()
+
+
+def start_job(spec, actor):
+    """One picture: a batch of one. Kept for the page's older single form."""
+    look = spec.get("look") or {}
+    batch = {"mode": spec.get("mode"), "note": spec.get("note"), "colour": spec.get("colour"),
+             "bases": [spec.get("base") or {}], "copy_from": spec.get("copy_from")}
+    if batch["mode"] == "look":
+        batch["look"] = look
+    else:
+        batch["dials"] = [{"sheet_id": look.get("sheet_id"), "n": look.get("n"),
+                           "colour": spec.get("colour")}]
+    return start_batch(batch, actor)[0]
+
+
+def start_batch(spec, actor):
+    """Record one job per watch and dial, save each one's inputs, and queue
+    them. Returns the new job ids, first made first. Every check runs before
+    anything is written, so a bad request leaves nothing half-made."""
+    mode = "look" if spec.get("mode") == "look" else "dial"
+    note = re.sub(r"\s+", " ", str(spec.get("note") or "")).strip()[:300]
+    bases = [b for b in (spec.get("bases") or []) if isinstance(b, dict)]
+    if not bases or not all(b.get("product_id") or b.get("upload") for b in bases):
+        raise ColourwayError("Pick a watch first.")
+    if mode == "dial":
+        looks = []
+        for choice in [c for c in (spec.get("dials") or []) if isinstance(c, dict)]:
+            row, dial = _dial_choice(choice)
+            looks.append({"sheet": row, "dial": dial,
+                          "colour": _clean_colour(choice.get("colour")) or dial.get("colour") or ""})
+        if not looks:
+            raise ColourwayError("Pick a dial first.")
+    else:
+        if not (spec.get("look") or {}).get("upload"):
+            raise ColourwayError("Add a reference photo first.")
+        looks = [{"upload": spec["look"]["upload"], "colour": _clean_colour(spec.get("colour"))}]
+    total = len(bases) * len(looks)
+    if total > MAX_BATCH:
+        raise ColourwayError(f"That is {total} pictures. Make up to {MAX_BATCH} at a time.")
+    copy_product = product(spec["copy_from"]) if spec.get("copy_from") else None
+
+    # Each watch's photos once, into a staging folder; each job gets a copy.
+    stage = os.path.join(ROOT, "staging", secrets.token_hex(6))
+    os.makedirs(stage, exist_ok=True)
+    try:
+        staged = []
+        for i, b in enumerate(bases):
+            folder = os.path.join(stage, str(i))
+            os.makedirs(folder, exist_ok=True)
+            entry = {"folder": folder, "product": None, "tlco": False}
+            if b.get("product_id"):
+                p = product(b["product_id"])
+                photos = product_photos(p)
                 if not photos["hero"]:
-                    raise ColourwayError("That watch has no photo on the store.")
+                    raise ColourwayError(f"{p['title']} has no photo on the store.")
                 _fetch(photos["hero"]["image"]["url"], os.path.join(folder, "base.jpg"))
-                tlco = photos["tlco"]
-                if tlco:
+                if photos["tlco"]:
                     try:
-                        _fetch(tlco["image"]["url"], os.path.join(folder, "base-tlco.jpg"))
+                        _fetch(photos["tlco"]["image"]["url"], os.path.join(folder, "base-tlco.jpg"))
+                        entry["tlco"] = True
                     except ColourwayError:
-                        tlco = None
+                        pass
+                entry["product"] = p
             else:
-                _save_upload(base["upload"], os.path.join(folder, "base.jpg"))
-            if mode == "dial":
-                shutil.copyfile(look_src, os.path.join(folder, "look.jpg"))
-            else:
-                _save_upload(look["upload"], os.path.join(folder, "look.jpg"))
-        except ColourwayError as exc:
-            _update(jid, status="failed", step=None, error=str(exc))
-            raise
-        _update(jid, has_tlco=1 if tlco else 0)
-    except BaseException:
+                _save_upload(b["upload"], os.path.join(folder, "base.jpg"))
+            staged.append(entry)
+        if mode == "look":
+            _save_upload(looks[0]["upload"], os.path.join(stage, "look.jpg"))
+
+        ids = []
+        for entry in staged:
+            base_product = entry["product"]
+            source = copy_product or base_product
+            for lk in looks:
+                conn = db()
+                try:
+                    cur = conn.execute(
+                        "INSERT INTO colourways (created_by, mode, colour, note, base_kind, "
+                        "base_product_id, base_title, copy_product_id, copy_title, status, step, "
+                        "has_tlco) VALUES (?,?,?,?,?,?,?,?,?,'queued','Waiting its turn',?)",
+                        (actor, mode, lk["colour"], note, "product" if base_product else "upload",
+                         (base_product or {}).get("id"),
+                         (base_product or {}).get("title") or "Uploaded photo",
+                         (source or {}).get("id"), (source or {}).get("title"),
+                         1 if entry["tlco"] else 0))
+                    conn.commit()
+                    jid = cur.lastrowid
+                finally:
+                    conn.close()
+                folder = job_dir(jid)
+                os.makedirs(folder, exist_ok=True)
+                for name in ("base.jpg", "base-tlco.jpg"):
+                    src = os.path.join(entry["folder"], name)
+                    if os.path.exists(src):
+                        shutil.copyfile(src, os.path.join(folder, name))
+                if mode == "dial":
+                    sheet, dial = lk["sheet"], lk["dial"]
+                    shutil.copyfile(os.path.join(sheet_dir(sheet["id"]), dial["file"]),
+                                    os.path.join(folder, "look.jpg"))
+                    shutil.copyfile(os.path.join(sheet_dir(sheet["id"]), "sheet.jpg"),
+                                    os.path.join(folder, "sheet.jpg"))
+                    with open(os.path.join(folder, "dial.json"), "w") as fh:
+                        json.dump({"sheet_id": sheet["id"], **dial}, fh)
+                else:
+                    shutil.copyfile(os.path.join(stage, "look.jpg"), os.path.join(folder, "look.jpg"))
+                ids.append(jid)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+    if mode == "dial":
+        for lk in looks:
+            _remember_colour(lk["sheet"]["id"], lk["dial"]["n"], lk["colour"])
+    _kick()
+    return ids
+
+
+# ------------------------------------------------------------------- queue
+def _claim_next():
+    """The oldest queued job, marked working in the same statement so two
+    workers could never take the same one."""
+    conn = db()
+    try:
+        row = conn.execute("SELECT id FROM colourways WHERE status='queued' ORDER BY id LIMIT 1").fetchone()
+        if not row:
+            return None
+        cur = conn.execute("UPDATE colourways SET status='working', step='Starting' "
+                           "WHERE id=? AND status='queued'", (row["id"],))
+        conn.commit()
+        return row["id"] if cur.rowcount == 1 else _claim_next()
+    finally:
+        conn.close()
+
+
+def _has_queued():
+    conn = db()
+    try:
+        return conn.execute("SELECT 1 FROM colourways WHERE status='queued' LIMIT 1").fetchone() is not None
+    finally:
+        conn.close()
+
+
+def _kick():
+    """Start the worker unless it is already running."""
+    if JOB_SLOT.acquire(blocking=False):
+        threading.Thread(target=_worker, daemon=True).start()
+
+
+def _worker():
+    try:
+        while True:
+            jid = _claim_next()
+            if jid is None:
+                break
+            _run_job(jid)
+    finally:
         JOB_SLOT.release()
-        raise
-    threading.Thread(target=_run_job, args=(jid,), daemon=True).start()
-    return jid
+        # a job queued between the last look and the release still gets made
+        if _has_queued():
+            _kick()
+
+
+def _find_old_dial(job_id):
+    """A dial-photo job made before the code swap kept only the dial's crop.
+    That crop is a byte copy of the sheet's, so the sheet and dial are found
+    again by comparing bytes, and the job can be made in code."""
+    folder = job_dir(job_id)
+    try:
+        with open(os.path.join(folder, "look.jpg"), "rb") as fh:
+            crop = fh.read()
+    except OSError:
+        return False
+    conn = db()
+    try:
+        sheets = conn.execute("SELECT id, dials FROM colourway_sheets ORDER BY id DESC").fetchall()
+    finally:
+        conn.close()
+    for sh in sheets:
+        for d in json.loads(sh["dials"] or "[]"):
+            try:
+                with open(os.path.join(sheet_dir(sh["id"]), d["file"]), "rb") as fh:
+                    if fh.read() != crop:
+                        continue
+            except OSError:
+                continue
+            shutil.copyfile(os.path.join(sheet_dir(sh["id"]), "sheet.jpg"),
+                            os.path.join(folder, "sheet.jpg"))
+            with open(os.path.join(folder, "dial.json"), "w") as fh:
+                json.dump({"sheet_id": sh["id"], **d}, fh)
+            return True
+    return False
 
 
 def retry_job(job_id, note, actor):
@@ -936,23 +1088,40 @@ def retry_job(job_id, note, actor):
         raise ColourwayError("That one is already on the store.")
     if row.get("product_id"):
         raise ColourwayError("A copy of this one is already in Shopify. Open it there.")
-    if row["status"] == "working":
+    if row["status"] in ("working", "queued"):
         raise ColourwayError("It is still being made.", 409)
     if not os.path.exists(os.path.join(job_dir(job_id), "base.jpg")):
         raise ColourwayError("Its photos are gone. Start a new one.", 404)
-    if not JOB_SLOT.acquire(blocking=False):
-        raise ColourwayError("A picture is already being made. Give it a moment.", 409)
-    try:
-        fields = {"status": "working", "step": "Getting the photos ready",
-                  "error": None, "tlco_error": None}
-        if note is not None:
-            fields["note"] = re.sub(r"\s+", " ", str(note)).strip()[:300]
-        _update(job_id, **fields)
-    except BaseException:
-        JOB_SLOT.release()
-        raise
-    threading.Thread(target=_run_job, args=(int(job_id),), daemon=True).start()
+    # Dial pictures are made in code only. One made before that, whose loose
+    # dial cannot be found again, is refused here and left as it was, rather
+    # than sent to an image engine.
+    if row["mode"] == "dial" and not os.path.exists(os.path.join(job_dir(job_id), "dial.json")):
+        if not _find_old_dial(job_id):
+            raise ColourwayError("This one was made before dial pictures moved into code, and the dial "
+                                 "photo it came from is no longer here. Pick the watch and the dial "
+                                 "again above to make it in code.", 409)
+    fields = {"status": "queued", "step": "Waiting its turn", "error": None, "tlco_error": None}
+    if note is not None:
+        fields["note"] = re.sub(r"\s+", " ", str(note)).strip()[:300]
+    _update(job_id, **fields)
+    _kick()
     return int(job_id)
+
+
+def _code_picture(job, base_name, result_name, thumb_name, step):
+    """The dial swap in code: deterministic, so there is nothing to retry. A
+    photo it cannot do comes back as a plain reason, not a picture."""
+    folder = job_dir(job["id"])
+    _update(job["id"], step=step)
+    with open(os.path.join(folder, "dial.json")) as fh:
+        dial = json.load(fh)
+    info = _img("swap", os.path.join(folder, base_name), os.path.join(folder, "sheet.jpg"),
+                json.dumps({k: dial[k] for k in ("fx", "fy", "fr")}),
+                os.path.join(folder, result_name), timeout=180, soft=True)
+    if not info.get("ok"):
+        raise ColourwayError(info.get("why") or info.get("error") or "The swap did not work on this photo.", 422)
+    _img("thumb", os.path.join(folder, result_name), os.path.join(folder, thumb_name), 720, timeout=60)
+    return info, "code"
 
 
 def _one_picture(job, base_name, result_name, thumb_name, step):
@@ -997,11 +1166,16 @@ def _one_picture(job, base_name, result_name, thumb_name, step):
 
 
 def _run_job(job_id):
+    """Make one job's picture (and its TLCO logo twin). Never raises: a job
+    that cannot be made ends as failed with the reason on it."""
     try:
         job = job_row(job_id)
+        if not job:
+            return
+        code = job["mode"] == "dial" and os.path.exists(os.path.join(job_dir(job_id), "dial.json"))
+        maker = _code_picture if code else _one_picture
         try:
-            info, engine = _one_picture(job, "base.jpg", "result.jpg", "thumb.jpg",
-                                        "Making the picture")
+            info, engine = maker(job, "base.jpg", "result.jpg", "thumb.jpg", "Making the picture")
         except ColourwayError as exc:
             _update(job_id, status="failed", step=None, error=str(exc))
             return
@@ -1011,16 +1185,15 @@ def _run_job(job_id):
         _update(job_id, **fields)
         if job["has_tlco"]:
             try:
-                _one_picture(job, "base-tlco.jpg", "result-tlco.jpg", "thumb-tlco.jpg",
-                             "Making the TLCO logo picture")
+                maker(job, "base-tlco.jpg", "result-tlco.jpg", "thumb-tlco.jpg",
+                      "Making the TLCO logo picture")
             except ColourwayError as exc:
                 _update(job_id, tlco_error=str(exc))
         _update(job_id, status="made", step=None, error=None)
     except Exception as exc:                      # never leave a job spinning
+        traceback.print_exc()
         _update(job_id, status="failed", step=None,
                 error=f"Something went wrong while making the picture ({type(exc).__name__}).")
-    finally:
-        JOB_SLOT.release()
 
 
 def discard(job_id):
@@ -1035,23 +1208,36 @@ def discard(job_id):
         raise ColourwayError("It is still being made.", 409)
     conn = db()
     try:
-        conn.execute("DELETE FROM colourways WHERE id=?", (int(job_id),))
+        # in one statement, so the worker cannot take it in between
+        cur = conn.execute("DELETE FROM colourways WHERE id=? AND status IN ('queued','made','failed') "
+                           "AND product_id IS NULL", (int(job_id),))
         conn.commit()
     finally:
         conn.close()
+    if cur.rowcount != 1:
+        raise ColourwayError("It is being made right now. Delete it when it is done.", 409)
     shutil.rmtree(job_dir(job_id), ignore_errors=True)
 
 
 def recover_stuck():
-    """A restart mid-job leaves a row saying 'working' for ever. Close those."""
+    """A restart mid-job leaves a row saying 'working' for ever. A code swap
+    goes back in the queue (it costs nothing to make again); an engine picture
+    waits for Try again, so a restart never spends an engine call by itself.
+    Then the worker starts for anything still queued."""
     conn = db()
     try:
-        conn.execute("UPDATE colourways SET status='failed', step=NULL, "
-                     "error='The server restarted while this was being made. Press Try again.' "
-                     "WHERE status='working'")
+        for row in conn.execute("SELECT id FROM colourways WHERE status='working'").fetchall():
+            if os.path.exists(os.path.join(job_dir(row["id"]), "dial.json")):
+                conn.execute("UPDATE colourways SET status='queued', step='Waiting its turn' "
+                             "WHERE id=?", (row["id"],))
+            else:
+                conn.execute("UPDATE colourways SET status='failed', step=NULL, error='The server "
+                             "restarted while this was being made. Press Try again.' WHERE id=?",
+                             (row["id"],))
         conn.commit()
     finally:
         conn.close()
+    _kick()
 
 
 # ------------------------------------------------------------------ listing
