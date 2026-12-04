@@ -291,7 +291,10 @@ function ready(){
   else if(S.mode==='dial'&&!S.dial)why='Pick a dial.';
   else if(S.mode==='look'&&!S.lookUpload)why='Add the reference photo.';
   $('cw-why').textContent=why||engineNote();}
-function engineNote(){return 'Takes about half a minute. Only the dial changes; the rest of the photo stays as it is.';}
+function engineNote(){
+  return S.mode==='look'
+    ?'Takes about half a minute. Your watch keeps its shape and angle; its colours follow the reference. Its brand and logo are not copied.'
+    :'Takes about half a minute. Only the dial changes; the rest of the photo stays as it is.';}
 function make(){
   if(S.busy)return;S.busy=true;ready();
   var body={mode:S.mode,colour:$('cw-colour').value.trim(),
@@ -325,7 +328,11 @@ function jobCard(j){
       (j.product_status==='ACTIVE'?'Live':'Hidden draft')+'</span> '+
       (j.store_url&&j.product_status==='ACTIVE'?'<a href="'+esc(j.store_url)+'" target="_blank" rel="noopener">View on the site ↗</a> · ':'')+
       (j.admin_url?'<a href="'+esc(j.admin_url)+'" target="_blank" rel="noopener">Open in Shopify ↗</a>':'')+'</div>';}
-  if(j.status==='made'||j.status==='failed'){
+  var stuck=!!j.admin_url&&j.status!=='published';
+  if(stuck)h+='<div class="cw-err">Publishing stopped part-way'+(j.publish_error?': '+esc(j.publish_error):'.')+
+    ' A hidden draft is in Shopify; it is not on the site. <a href="'+esc(j.admin_url)+
+    '" target="_blank" rel="noopener">Open it in Shopify ↗</a></div>';
+  if(!stuck&&(j.status==='made'||j.status==='failed')){
     h+='<div class="cw-retry" data-retry="'+j.id+'" hidden><input class="cw-input" maxlength="300" '+
       'placeholder="What should change? (optional)"><button type="button" class="btn" data-again="'+j.id+'">Make it again</button></div>';
     h+='<div class="cw-acts">';

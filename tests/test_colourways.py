@@ -135,16 +135,21 @@ class PictureTests(unittest.TestCase):
         d.ellipse([200, 230, 700, 730], fill=(150, 150, 155))          # case
         d.ellipse([280, 310, 620, 650], fill=(20, 30, 90))             # dial
         d.rectangle([444, 330, 456, 380], fill=(240, 240, 240))       # an index
+        d.rectangle([400, 560, 500, 572], fill=(240, 240, 240))       # a printed word
         base.save(sys.argv[1] + "/base.jpg", quality=95)
         prep = C.head_frame(C._open(sys.argv[1] + "/base.jpg"))
         out["frame"] = prep
         frame = prep or C.full_frame(base)
-        shown = C.frame_pixels(base, frame).resize((1024, 1024))
-        # the "engine": same picture, dial recoloured purple, slightly shifted
-        a = np.asarray(shown).astype(int)
-        navy = (abs(a[..., 0] - 20) < 25) & (abs(a[..., 1] - 30) < 25) & (abs(a[..., 2] - 90) < 30)
-        a[navy] = [120, 40, 200]
-        ans = Image.fromarray(a.clip(0, 255).astype("uint8"))
+        # the "engine": the dial repainted purple, the word misspelt (a gap in
+        # it), a mark it invented, and the whole picture nudged a little
+        ans = Image.open(sys.argv[1] + "/base.jpg").convert("RGB")
+        da = ImageDraw.Draw(ans)
+        da.ellipse([280, 310, 620, 650], fill=(120, 40, 200))
+        da.rectangle([444, 330, 456, 380], fill=(240, 240, 240))
+        da.rectangle([400, 560, 446, 572], fill=(240, 240, 240))
+        da.rectangle([450, 560, 500, 572], fill=(240, 240, 240))
+        da.rectangle([520, 470, 532, 482], fill=(240, 240, 240))
+        ans = C.frame_pixels(ans, frame).resize((1024, 1024))
         ans = ans.transform(ans.size, Image.AFFINE, (1, 0, -3, 0, 1, 2), fillcolor=(248, 249, 244))
         ans.save(sys.argv[1] + "/answer.png")
         rep = C.finish(C._open(sys.argv[1] + "/base.jpg"), frame,
@@ -154,6 +159,9 @@ class PictureTests(unittest.TestCase):
         org = np.asarray(Image.open(sys.argv[1] + "/base.jpg").convert("RGB")).astype(int)
         out["dial_px"] = res[480, 330].tolist()
         out["index_px"] = res[355, 450].tolist()
+        out["gap_px"] = res[566, 448].tolist()
+        out["word_px"] = res[566, 420].tolist()
+        out["invented_px"] = res[476, 526].tolist()
         out["outside_max_diff"] = int(abs(res[:200] - org[:200]).max())
         out["case_max_diff"] = int(abs(res[480, 215:265] - org[480, 215:265]).max())
         # a dial sheet: three dials on a carpet-grey table
@@ -205,6 +213,16 @@ class PictureTests(unittest.TestCase):
 
     def test_index_survives(self):
         self.assertGreater(min(self.out["index_px"]), 200)
+
+    def test_original_print_is_kept(self):
+        # The misspelt word comes back whole, from the original photo, and the
+        # mark the model invented gives way to the new dial colour.
+        self.assertTrue(self.out["report"]["parts"]["used"], self.out["report"])
+        self.assertGreater(min(self.out["word_px"]), 200)
+        self.assertGreater(min(self.out["gap_px"]), 190)
+        r, g, b = self.out["invented_px"]
+        self.assertGreater(b, 150)
+        self.assertLess(g, 100)
 
     def test_sheet_dials(self):
         self.assertEqual(len(self.out["dials"]), 3)

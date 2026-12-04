@@ -457,6 +457,118 @@ def _dial_rim(B, cx, cy, r_eq, n):
     return float(x), float(y), float(r)
 
 
+# --------------------------------------------------------- keeping the parts
+def _surface(img, inside, R):
+    """The dial's own colour round each pixel: a wide median, so the thin
+    things on it (print, hands, markers, the date window) drop out."""
+    s = max(1, int(round(R / 80)))
+    small = img[::s, ::s]
+    m = inside[::s, ::s]
+    small = np.where(m[..., None], small, np.median(small[m], axis=0))
+    win = max(9, int(round(R * 0.40 / s)) | 1)
+    h, w = img.shape[:2]
+    return np.stack([np.asarray(Image.fromarray(
+        ndi.median_filter(small[..., c], size=win, mode="nearest").astype(np.float32), "F")
+        .resize((w, h), Image.BILINEAR)) for c in range(3)], -1)
+
+
+def _stand_out(img, surface):
+    """How far each pixel is from the dial colour round it. Colour counts
+    double, so grey steel on a blue dial stands out even where it is no
+    brighter than the dial."""
+    L, Ls = img.mean(-1, keepdims=True), surface.mean(-1, keepdims=True)
+    chroma = (img - L) - (surface - Ls)
+    return np.sqrt((L - Ls)[..., 0] ** 2 + 2.0 * (chroma ** 2).sum(-1))
+
+
+def _keep_parts(B, A, cx, cy, R, strong=70.0):
+    """Put the original dial's hands, markers, print and date window back over
+    the model's answer, so a misspelt word or a redrawn hand never reaches the
+    store: the model supplies only the dial surface. The parts' soft edges are
+    moved from the old dial colour to the new one."""
+    n = B.shape[0]
+    pad = int(R) + 4
+    x0, x1 = max(0, int(cx) - pad), min(n, int(cx) + pad + 1)
+    y0, y1 = max(0, int(cy) - pad), min(n, int(cy) + pad + 1)
+    b, a = B[y0:y1, x0:x1], A[y0:y1, x0:x1]
+    yy, xx = np.mgrid[y0:y1, x0:x1]
+    inside = np.hypot(xx - cx, yy - cy) < R * 0.965
+    disc_area = float(inside.sum())
+    if disc_area < 400:
+        return A, {"used": False}
+    s_old, s_new = _surface(b, inside, R), _surface(a, inside, R)
+    d_old, d_new = _stand_out(b, s_old), _stand_out(a, s_new)
+    k = max(3, int(round(R / 40)) | 1)
+    near_old = ndi.maximum_filter(d_old, size=k)
+    near_new = ndi.maximum_filter(d_new, size=k)
+    cover = np.clip(d_old / np.maximum(near_old, strong), 0, 1)
+    # A part is something the model kept too: it stands out in the answer as
+    # well, at the same place, with a little slack for a misspelt word. The
+    # old dial's texture and shading changed with the colour, so they fail.
+    slack = ndi.maximum_filter(d_new, size=max(5, int(round(R / 25)) | 1))
+    M = (cover > 0.3) & (near_old >= strong) & (slack >= strong) & inside
+    # On a dark dial the parts are the light things (steel, white print) and
+    # the dark ones they enclose (the date numeral). Anything else darker than
+    # the dial is shadow, and the model drew its own for its own hands.
+    Lb, Ls = b.mean(-1), s_old.mean(-1)
+    if float(np.median(Ls[inside])) < 110:
+        light = M & (Lb >= Ls)
+        M = light | (M & ndi.binary_fill_holes(light))
+    lab, count = ndi.label(M)
+    sizes = ndi.sum(M, lab, range(1, count + 1)) if count else []
+    keep = np.zeros_like(M)
+    leave = np.zeros_like(M)
+    tally = {"kept": 0, "unreadable": 0, "texture": 0, "large": 0}
+    for i, size in enumerate(sizes, start=1):
+        if size < 6:
+            continue
+        part = lab == i
+        if size > 0.06 * disc_area:          # a sub-dial or a two-tone dial
+            tally["large"] += 1
+            continue
+        core = part & (cover > 0.7)
+        if not core.any():
+            core = part
+        ob, os_ = b[core].mean(0), s_old[core].mean(0)
+        cb, cs = ob - ob.mean(), os_ - os_.mean()
+        ncb, ncs = float(np.sqrt((cb ** 2).sum())), float(np.sqrt((cs ** 2).sum()))
+        # Steel, white, black or gold; never a brighter patch of the old
+        # colour, which is the dial's texture catching the light.
+        if ncs > 12 and ncb > 0.5 * ncs and float((cb * cs).sum()) > 0.8 * ncb * ncs:
+            tally["texture"] += 1
+            continue
+        # A part that would not read on the new colour (white print on a
+        # white dial) is left as the model drew it.
+        if _stand_out(ob[None], s_new[core].mean(0)[None])[0] < 45:
+            tally["unreadable"] += 1
+            leave |= part
+            continue
+        keep |= part
+        tally["kept"] += 1
+    share = float(keep.sum()) / disc_area
+    info = {**tally, "share": round(share, 3)}
+    if not tally["kept"] or share > 0.30:
+        info["used"] = False
+        return A, info
+    # The model's own print and markers that do not sit on the original's (a
+    # misspelt word, a marker drawn a touch larger) give way to the new surface.
+    MA = (d_new / np.maximum(near_new, strong) > 0.3) & (near_new >= strong) & inside
+    guard = ndi.binary_dilation(keep | leave, iterations=max(2, k // 2))
+    erase = (ndi.binary_dilation(MA & ~guard, iterations=1) & inside
+             & ~ndi.binary_dilation(keep, iterations=1))
+    interior = ndi.binary_erosion(keep, iterations=2)
+    cov = np.where(interior, 1.0, cover)
+    parts = b + (1 - cov[..., None]) * (s_new - s_old)
+    wk = ndi.gaussian_filter(ndi.binary_dilation(keep, iterations=1).astype(np.float32), 0.7)
+    we = ndi.gaussian_filter(erase.astype(np.float32), 1.0)
+    out = a * (1 - we[..., None]) + s_new * we[..., None]
+    out = out * (1 - wk[..., None]) + parts * wk[..., None]
+    A = A.copy()
+    A[y0:y1, x0:x1] = out
+    info.update({"used": True, "erased": round(float(erase.sum()) / disc_area, 3)})
+    return A, info
+
+
 def finish(base, frame, answer, mode, out_path, icc=None):
     """Composite the model's answer into the original. Returns a report dict;
     ok False means nothing was written and `why` says what went wrong."""
@@ -517,6 +629,7 @@ def finish(base, frame, answer, mode, out_path, icc=None):
             # of a dial, and a ring of the old colour would be left behind. So
             # the edge comes from the original photo's own dial rim.
             cx, cy, R = rim
+            A, info["parts"] = _keep_parts(B, A, cx, cy, R)
             feather = max(2.0, n / 300)
             alpha = np.clip((R - np.hypot(xx - cx, yy - cy)) / feather + 0.5, 0, 1)
             info.update({"shape": "circle", "cx": round(cx / n, 4),

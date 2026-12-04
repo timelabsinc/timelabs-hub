@@ -24,6 +24,7 @@ import sqlite3
 import subprocess
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -173,6 +174,10 @@ def job_public(row):
         out["store_url"] = f"{STORE_URL}/products/{row['product_handle']}"
     if row.get("product_id"):
         out["admin_url"] = _admin_url(row["product_id"])
+        try:
+            out["publish_error"] = json.loads(row.get("publish_log") or "{}").get("error")
+        except json.JSONDecodeError:
+            out["publish_error"] = None
     return out
 
 
@@ -927,6 +932,8 @@ def retry_job(job_id, note, actor):
         raise ColourwayError("That one is gone.", 404)
     if row["status"] == "published":
         raise ColourwayError("That one is already on the store.")
+    if row.get("product_id"):
+        raise ColourwayError("A copy of this one is already in Shopify. Open it there.")
     if row["status"] == "working":
         raise ColourwayError("It is still being made.", 409)
     if not os.path.exists(os.path.join(job_dir(job_id), "base.jpg")):
@@ -1141,6 +1148,9 @@ def plan(job_id, fields):
     if job["mode"] == "look":
         notes.append("Read the dial in the picture before publishing: it must carry our own name, "
                      "not the reference's.")
+    rise = _price_rise_note(source["id"])
+    if rise:
+        notes.append(rise)
     published_on = [n["publication"]["name"] for n in source["resourcePublicationsV2"]["nodes"]
                     if n.get("isPublished")]
     return {
@@ -1162,6 +1172,32 @@ def plan(job_id, fields):
         "gallery": len(photos["gallery"]),
         "sales_channels": published_on,
     }
+
+
+# The one-off price rise on Saturday 5 December 2026 (tl-price-rise.timer)
+# changes listed variants of 27 watches by id. A copy made before it starts at
+# the old price and is not on that list, so the publish sheet says so. After
+# the rise this finds nothing and says nothing.
+PRICE_RISE_FILE = "/root/scratch/price-timer/price-list.json"
+PRICE_RISE_AT = 1796495340          # 2026-12-05 23:59 IST
+
+
+def _price_rise_note(source_id):
+    if time.time() >= PRICE_RISE_AT:
+        return None
+    try:
+        with open(PRICE_RISE_FILE) as fh:
+            rows = [r for r in json.load(fh) if r.get("product_id") == source_id]
+        old = sorted({int(float(r["old_price"])) for r in rows})
+        new = sorted({int(float(r["new_price"])) for r in rows})
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if not rows:
+        return None
+    rupees = lambda xs: " / ".join(f"₹{x:,}" for x in xs)
+    return (f"The original's price goes up on Saturday 5 December at 23:59, from {rupees(old)} "
+            f"to {rupees(new)}. This copy is not part of that change: it starts at "
+            f"{rupees(old)} and stays there until you change it in Shopify.")
 
 
 def _option_summary(variants):
@@ -1345,14 +1381,20 @@ def publish(job_id, fields, actor, hub_event=None):
             _update(job_id, status="published", product_status=status,
                     published_at=time.strftime("%Y-%m-%d %H:%M:%S"),
                     publish_log=json.dumps(log))
-        except ColourwayError as exc:
+        except Exception as exc:
+            known = isinstance(exc, ColourwayError)
+            why = str(exc) if known else f"Something went wrong ({type(exc).__name__}: {exc})."
+            if not known:
+                traceback.print_exc()
             if new_id:
-                log["error"] = str(exc)
+                log["error"] = why
                 _update(job_id, publish_log=json.dumps(log))
                 raise ColourwayError(
-                    f"{exc} The copy was saved as a hidden draft and is not on the site. "
-                    "Open it in Shopify to finish or delete it.", exc.status)
-            raise
+                    f"{why} The copy was saved as a hidden draft and is not on the site. "
+                    "Open it in Shopify to finish or delete it.", 502)
+            if known:
+                raise
+            raise ColourwayError(why, 500)
         finally:
             _unshare(tokens)
         with _CATALOGUE_LOCK:
