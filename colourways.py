@@ -403,9 +403,10 @@ function jobCard(j){
   var h='<article class="cw-job'+(S.selecting&&S.sel[j.id]?' picked':'')+'" data-id="'+j.id+'"><div class="cw-pics">'+left+right+
     '</div><div class="cw-body"><div class="cw-title">'+esc(j.base_title||'Uploaded photo')+'</div>'+
     '<div class="cw-sub">'+colour+' · '+esc(ago(j.created_at))+'</div>';
-  /* The code swap keeps the watch's own dial layout: say so next to the dial it used. */
-  if(code&&f.look&&j.status!=='failed')h+='<div class="cw-dialnote"><img alt="" src="'+esc(f.look)+'"><span>This loose dial\'s colour and finish, '+
-    'on this watch\'s own markers and print.</span></div>';
+  /* The code swap fits the loose dial itself under the watch's own hands: say so next to the dial it used
+     (only on a picture the transplant made: one from before it has no hands_reach in its info). */
+  if(code&&f.look&&j.status!=='failed'&&(j.info||{}).hands_reach)h+='<div class="cw-dialnote"><img alt="" src="'+esc(f.look)+'"><span>This loose dial, '+
+    'fitted under the watch\'s own hands.</span></div>';
   if(j.status==='failed')h+='<div class="cw-err">'+esc(j.error||'That did not work.')+'</div>';
   if(j.status==='made'&&j.tlco_error)h+='<div class="cw-warn">The TLCO logo picture did not come out: '+esc(j.tlco_error)+'</div>';
   if(j.status==='published'){
@@ -418,8 +419,14 @@ function jobCard(j){
     ' A hidden draft is in Shopify; it is not on the site. <a href="'+esc(j.admin_url)+
     '" target="_blank" rel="noopener">Open it in Shopify ↗</a></div>';
   if(!stuck&&(j.status==='made'||j.status==='failed'||j.status==='queued')){
-    /* a code swap comes out the same every time, so only an engine picture gets Try again */
+    /* a code swap comes out the same every time, so only an engine picture gets Try again
+       with a note; a code picture made or refused before the dial transplant went in
+       (5 Dec 2026 13:00 UTC; its info has no hands_reach) can be made again with it, in one
+       tap. A refusal saves no info, so the date keeps the button off pictures the
+       transplant itself refused. */
     var again=!code&&j.status!=='queued';
+    var remake=code&&(j.status==='made'||j.status==='failed')&&!(j.info||{}).hands_reach&&
+      String(j.created_at||'')<'2026-12-05 13:00:00';
     if(again)h+='<div class="cw-retry" data-retry="'+j.id+'" hidden><input class="cw-input" maxlength="300" '+
       'placeholder="What should change? (optional)"><button type="button" class="btn" data-again="'+j.id+'">Make it again</button></div>';
     h+='<div class="cw-acts">';
@@ -428,6 +435,7 @@ function jobCard(j){
       else h+=S.admin?'<button type="button" class="btn primary" data-pub="'+j.id+'">Publish…</button>'
         :'<span class="cw-sub">Ask an admin to publish it.</span>';}
     if(again)h+='<button type="button" class="btn" data-try="'+j.id+'">Try again</button>';
+    if(remake)h+='<button type="button" class="btn" data-remake="'+j.id+'">Make it again</button>';
     h+='<span class="cw-sp"></span><button type="button" class="cw-x" data-del="'+j.id+'">'+
       (j.status==='queued'?'Take out of the queue':'Delete')+'</button></div>';}
   return h+'</div></article>';}
@@ -477,6 +485,9 @@ $('cw-jobs').addEventListener('click',function(e){
     note=document.querySelector('[data-retry="'+id+'"] input').value.trim();b.disabled=true;
     req('/retry',{id:id,note:note}).then(function(j){S.jobs=S.jobs.map(function(x){return x.id===id?j.job:x;});
       drawJobs();watch();}).catch(function(e2){toast(e2.message);b.disabled=false;});return;}
+  if(b.hasAttribute('data-remake')){var rid=+b.getAttribute('data-remake');b.disabled=true;
+    req('/retry',{id:rid}).then(function(j){S.jobs=S.jobs.map(function(x){return x.id===rid?j.job:x;});
+      drawJobs();watch();}).catch(function(e4){toast(e4.message);b.disabled=false;});return;}
   if(b.hasAttribute('data-del')){var d=+b.getAttribute('data-del'),q=(find(d)||{}).status==='queued';
     if(!confirm(q?'Take this picture out of the queue? It will not be made.':
       'Delete this picture? It is not on the store, so nothing else changes.'))return;

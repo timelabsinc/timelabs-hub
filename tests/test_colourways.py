@@ -262,10 +262,13 @@ class PictureTests(unittest.TestCase):
 @unittest.skipUnless(os.path.exists(IMAGING_PY), "venv-imaging is not installed")
 class CodeSwapTests(unittest.TestCase):
     """The dial swap done in code, on synthetic photos: a navy dial with steel
-    index bars and hands, and a sheet with one loose purple dial on a table."""
+    hour bars, half-hour dots and hands, and a sheet with one loose purple
+    dial on a table, photographed turned 20 degrees, with a date window.
+    Also a black dial whose hour hand has a polished root by the cap as dark
+    as the dial (the 5 Dec bug: that hand was lost)."""
 
-    SCRIPT = textwrap.dedent('''
-        import json, os, sys
+    SCRIPT = textwrap.dedent(r"""
+        import json, math, os, sys
         import numpy as np
         from PIL import Image, ImageDraw
         sys.path.insert(0, "/root/ops-dashboard")
@@ -278,39 +281,92 @@ class CodeSwapTests(unittest.TestCase):
             d.rectangle([380, 0, 520, 975], fill=(170, 170, 172))     # bracelet
             d.ellipse([170, 200, 730, 760], fill=(150, 150, 155))     # case
             d.ellipse([200, 230, 700, 730], fill=dial)                # dial, r 250 at (450, 480)
-            for k in range(12):                                       # index bars
+            for k in range(12):
                 a = k * np.pi / 6
                 pts = []
                 for (r, w) in ((170, 9), (230, 9), (230, -9), (170, -9)):
                     x = 450 + r * np.sin(a) + w * np.cos(a)
                     y = 480 - r * np.cos(a) + w * np.sin(a)
                     pts.append((x, y))
-                d.polygon(pts, fill=steel)
-            d.line([(450, 480), (450, 330)], fill=steel, width=14)    # hour hand
+                d.polygon(pts, fill=steel)                            # hour bar
+                a2 = a + np.pi / 12
+                x, y = 450 + 200 * np.sin(a2), 480 - 200 * np.cos(a2)
+                d.ellipse([x - 8, y - 8, x + 8, y + 8], fill=steel)   # half-hour dot
+            d.line([(450, 480), (450, 330)], fill=steel, width=14)    # hour hand, to 12
             d.line([(450, 480), (590, 560)], fill=steel, width=10)    # minute hand
             d.ellipse([435, 465, 465, 495], fill=steel)
             im.save(path, quality=95)
+        def turned(cx, cy, r, deg, u, v):
+            a = math.radians(deg)
+            return (cx + r * math.cos(a) + u * math.cos(a) - v * math.sin(a),
+                    cy - r * math.sin(a) - u * math.sin(a) - v * math.cos(a))
         watch((22, 34, 92), (236, 236, 238), os.path.join(tmp, "navy.jpg"))
         watch((236, 236, 232), (206, 206, 206), os.path.join(tmp, "white.jpg"))
-        sheet = Image.new("RGB", (800, 800), (128, 126, 122))          # a grey table
-        ImageDraw.Draw(sheet).ellipse([200, 200, 600, 600], fill=(118, 62, 196))
+        # the loose dial, turned 20 degrees: minute dots, hour bars, a framed
+        # date window at its 3 o'clock
+        sheet = Image.new("RGB", (1000, 1000), (128, 126, 122))       # a grey table
+        d = ImageDraw.Draw(sheet)
+        d.ellipse([300, 300, 700, 700], fill=(118, 62, 196))
+        for k in range(60):
+            x, y = turned(500, 500, 185, 20 + 6 * k, 0, 0)
+            d.ellipse([x - 2.5, y - 2.5, x + 2.5, y + 2.5], fill=(240, 240, 240))
+        for k in range(12):
+            d.polygon([turned(500, 500, 0, 20 + 30 * k, u, v)
+                       for u, v in ((140, -4), (172, -4), (172, 4), (140, 4))], fill=(240, 240, 240))
+        d.polygon([turned(500, 500, 125, 20, u, v) for u, v in ((-22, -16), (22, -16), (22, 16), (-22, 16))],
+                  fill=(240, 240, 240))
+        d.polygon([turned(500, 500, 125, 20, u, v) for u, v in ((-17, -11), (17, -11), (17, 11), (-17, 11))],
+                  fill=(30, 30, 30))
         sheet.save(os.path.join(tmp, "sheet.jpg"), quality=95)
-        dial = {"fx": 0.5, "fy": 0.5, "fr": 0.25}
+        dial = {"fx": 0.5, "fy": 0.5, "fr": 0.2}
         res = os.path.join(tmp, "out.jpg")
         out["navy"] = SW.swap(os.path.join(tmp, "navy.jpg"), os.path.join(tmp, "sheet.jpg"), dial, res)
         if out["navy"].get("ok"):
             a = np.asarray(Image.open(res).convert("RGB")).astype(int)
             o = np.asarray(Image.open(os.path.join(tmp, "navy.jpg")).convert("RGB")).astype(int)
-            out["dial_px"] = a[480 - 100, 450 + 100 - 40].tolist()       # plain dial, between bars
-            out["bar_px"] = a[480 - 200, 450].tolist()                   # the 12 o'clock bar
+            out["dial_px"] = a[409, 521].tolist()                      # plain dial at 1:30
+            out["old_dot_px"] = a[287, 502].tolist()                   # the old half-hour dot
+            out["hand_px"] = a[400, 450].tolist()                      # the hour hand
+            out["window_px"] = a[472:489, 590:625].reshape(-1, 3).mean(0).round().tolist()
+            out["unturned_px"] = a[426, 597].tolist()                  # the window, had it not turned
             out["backdrop_max_diff"] = int(np.abs(a[:150, :] - o[:150, :]).max())
-        out["white"] = SW.swap(os.path.join(tmp, "white.jpg"), os.path.join(tmp, "sheet.jpg"), dial,
-                               os.path.join(tmp, "out2.jpg"))
-        out["white_written"] = os.path.exists(os.path.join(tmp, "out2.jpg"))
+        res2 = os.path.join(tmp, "out2.jpg")
+        out["white"] = SW.swap(os.path.join(tmp, "white.jpg"), os.path.join(tmp, "sheet.jpg"), dial, res2)
+        if out["white"].get("ok"):
+            a = np.asarray(Image.open(res2).convert("RGB")).astype(int)
+            out["white_dial_px"] = a[409, 521].tolist()
+            out["white_hand_px"] = a[400, 450].tolist()
+        # the dark root: black dial, hour hand to 2 dark for its first 26 px
+        im = Image.new("RGB", (900, 975), (248, 249, 244))
+        d = ImageDraw.Draw(im)
+        d.rectangle([380, 0, 520, 975], fill=(170, 170, 172))
+        d.ellipse([170, 200, 730, 760], fill=(150, 150, 155))
+        d.ellipse([200, 230, 700, 730], fill=(24, 26, 30))
+        for k in range(12):
+            a = k * np.pi / 6
+            d.polygon([(450 + r * np.sin(a) + w * np.cos(a), 480 - r * np.cos(a) + w * np.sin(a))
+                       for (r, w) in ((175, 8), (230, 8), (230, -8), (175, -8))], fill=(235, 235, 237))
+        def seg(r0, r1, deg, width, fill):
+            t = math.radians(deg)
+            d.line([(450 + r0 * math.sin(t), 480 - r0 * math.cos(t)),
+                    (450 + r1 * math.sin(t), 480 - r1 * math.cos(t))], fill=fill, width=width)
+        seg(14, 40, 60, 14, (30, 32, 36))
+        seg(40, 150, 60, 14, (225, 225, 228))
+        seg(0, 205, 300, 10, (232, 232, 234))
+        d.ellipse([437, 467, 463, 493], fill=(210, 210, 212))
+        im.save(os.path.join(tmp, "root.jpg"), quality=95)
+        res4 = os.path.join(tmp, "out4.jpg")
+        out["root"] = SW.swap(os.path.join(tmp, "root.jpg"), os.path.join(tmp, "sheet.jpg"), dial, res4)
+        if out["root"].get("ok"):
+            a = np.asarray(Image.open(res4).convert("RGB")).astype(int)
+            t = math.radians(60)
+            out["root_hand_px"] = a[int(round(480 - 100 * math.cos(t))), int(round(450 + 100 * math.sin(t)))].tolist()
+            out["root_dial_px"] = a[409, 521].tolist()
         out["nowatch"] = SW.swap(os.path.join(tmp, "sheet.jpg"), os.path.join(tmp, "sheet.jpg"), dial,
                                  os.path.join(tmp, "out3.jpg"))
+        out["nowatch_written"] = os.path.exists(os.path.join(tmp, "out3.jpg"))
         print(json.dumps(out))
-    ''')
+    """)
 
     @classmethod
     def setUpClass(cls):
@@ -328,32 +384,51 @@ class CodeSwapTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def test_dial_takes_the_loose_dials_colour(self):
+    def _purple(self, px):
+        r, g, b = px
+        self.assertGreater(r, 80, px)
+        self.assertGreater(b, 150, px)
+        self.assertLess(g, 100, px)
+
+    def test_the_loose_dial_replaces_the_watchs_own(self):
         rep = self.out["navy"]
         self.assertTrue(rep.get("ok"), rep)
-        r, g, b = self.out["dial_px"]
-        self.assertGreater(r, 80)                        # purple now, not navy
-        self.assertGreater(b, 150)
-        self.assertLess(g, 100)
+        self._purple(self.out["dial_px"])
+        self._purple(self.out["old_dot_px"])            # its old markers go with it
 
-    def test_steel_and_everything_outside_stay(self):
+    def test_hands_and_everything_outside_stay(self):
         rep = self.out["navy"]
         self.assertEqual(rep["outside_changed_px"], 0)   # before the JPEG save
-        self.assertGreaterEqual(rep["parts_kept_pct"], 95)
-        self.assertGreater(min(self.out["bar_px"]), 200)
+        self.assertGreaterEqual(rep["hands_kept_pct"], 95)
+        self.assertGreater(min(self.out["hand_px"]), 200)
         self.assertLessEqual(self.out["backdrop_max_diff"], 6)   # JPEG save only
 
-    def test_a_light_dial_is_refused_in_words(self):
+    def test_a_turned_loose_dial_is_set_upright_with_its_window_at_3(self):
+        rep = self.out["navy"]
+        self.assertAlmostEqual(rep["loose_dial"]["turn"], 20, delta=2)
+        self.assertTrue(rep["loose_dial"]["window"])
+        self.assertGreater(min(self.out["window_px"]), 170)       # a light date wheel at 3
+        self._purple(self.out["unturned_px"])
+
+    def test_a_light_dial_works_too(self):
         rep = self.out["white"]
-        self.assertFalse(rep["ok"])
-        self.assertEqual(rep["refused"], "no_parts")
-        self.assertIn("hands and markers", rep["why"])
-        self.assertFalse(self.out["white_written"])
+        self.assertTrue(rep.get("ok"), rep)
+        self._purple(self.out["white_dial_px"])
+        for c in self.out["white_hand_px"]:
+            self.assertLess(abs(c - 206), 12)             # the grey hand, kept
+
+    def test_a_hand_with_a_dark_root_is_kept(self):
+        rep = self.out["root"]
+        self.assertTrue(rep.get("ok"), rep)
+        self.assertGreater(min(self.out["root_hand_px"]), 200)    # still the light hand
+        self._purple(self.out["root_dial_px"])
 
     def test_no_watch_no_picture(self):
         rep = self.out["nowatch"]
         self.assertFalse(rep["ok"])
-        self.assertIn(rep["refused"], ("no_dial", "no_parts"))
+        self.assertIn(rep["refused"], ("no_dial", "not_round", "no_hands"))
+        self.assertTrue(rep["why"])
+        self.assertFalse(self.out["nowatch_written"])
 
 
 class QueueTests(unittest.TestCase):
