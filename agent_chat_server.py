@@ -1112,6 +1112,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/orders/photo":
             self._handle_order_photo(query)
             return
+        if path == "/pnl":
+            self._handle_pnl()
+            return
         if path == "/customers/list":
             self._handle_customers_list()
             return
@@ -2459,6 +2462,64 @@ class Handler(http.server.BaseHTTPRequestHandler):
             hub_event("orders_bulk", f"{len(created)} build(s) queued from a photo batch",
                      actor, app="orders")
         self._json(200, {"ok": True, "created": created, "failed": failed})
+
+    def _handle_pnl(self):
+        """The monthly P&L as data. Gated on the Ledger role: it is revenue
+        and cost in one response, which is exactly what orders/intake/supplier
+        accounts must not be able to pull by URL."""
+        if not self._has_tool("ledger"):
+            self._json(403, {"error": "not available for this account"})
+            return
+        import pnl
+        self._json(200, pnl.compute(DB, SUPPLIERS_DB))
+
+    def _handle_pnl_expense(self, action):
+        """Add or remove one hand-entered expense, then return the recomputed
+        statement so the page never shows a total that predates the change."""
+        if not self._has_tool("ledger"):
+            self._json(403, {"error": "not available for this account"})
+            return
+        import pnl
+        actor = self._order_user()
+        length = int(self.headers.get("Content-Length", 0))
+        try:
+            p = json.loads(self.rfile.read(min(length, 4096)).decode())
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            self._json(400, {"error": "bad request"})
+            return
+        if not isinstance(p, dict):
+            self._json(400, {"error": "bad request"})
+            return
+        conn = sqlite3.connect(DB, timeout=5)
+        try:
+            pnl.ensure_schema(conn)
+            if action == "save":
+                row, why = pnl.clean_expense(p)
+                if not row:
+                    self._json(400, {"error": why})
+                    return
+                conn.execute("INSERT INTO expenses (spent_on, category, amount_inr, note, actor) "
+                             "VALUES (?,?,?,?,?)", (row["spent_on"], row["category"],
+                                                    row["amount_inr"], row["note"], actor))
+                detail = f"{row['category']} ₹{row['amount_inr']:,.0f} on {row['spent_on']}"
+            else:
+                try:
+                    eid = int(p.get("id"))
+                except (TypeError, ValueError):
+                    self._json(400, {"error": "which expense?"})
+                    return
+                old = conn.execute("SELECT spent_on, category, amount_inr FROM expenses "
+                                   "WHERE id=?", (eid,)).fetchone()
+                if not old:
+                    self._json(404, {"error": "that expense is already gone"})
+                    return
+                conn.execute("DELETE FROM expenses WHERE id=?", (eid,))
+                detail = f"removed {old[1]} ₹{old[2]:,.0f} on {old[0]}"
+            conn.commit()
+        finally:
+            conn.close()
+        hub_event("expense_" + action, detail, actor, app="pnl")
+        self._json(200, pnl.compute(DB, SUPPLIERS_DB))
 
     def _handle_orders_delete(self):
         """Remove an order completely — the row, its line items, its timeline
@@ -4898,6 +4959,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._handle_reddit_sync()
         elif path == "/supplier/payment/record":
             self._handle_supplier_payment_record()
+        elif path == "/pnl/expense/save":
+            self._handle_pnl_expense("save")
+        elif path == "/pnl/expense/delete":
+            self._handle_pnl_expense("delete")
         elif path == "/orders/delete":
             self._handle_orders_delete()
         elif path == "/orders/bulk":
