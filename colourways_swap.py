@@ -78,6 +78,11 @@ TRACK_AT = 0.858
 CUTOUT_MIN_DOTS = 24
 # A cutout is square to the page; a turn read past this is a misread.
 CUTOUT_MAX_TURN = 8.0
+# Hand edges are unmixed (_matte) only on a dial at least this many px
+# across from its centre: on store photos (dial r 220-325 px) it takes the
+# old dial's rim off the hands; on small uploads (r 84-137 px, hands 4-6 px
+# wide) too little of a hand's inside is left to read, and its edge frays.
+MATTE_MIN_R = 200
 LUM = np.array([0.2126, 0.7152, 0.0722], np.float32)
 
 
@@ -1296,7 +1301,7 @@ def transplant(base, loose, geo, scale=SCALE, concentric=False):
     k_edge = M["k"] + (1 - M["wc"]) * (_edge_k(M, solid | part, rr) - M["kn"])
     k = np.clip(k_edge, 0, 1.5) * (1 - solid_w)
     s_ref = M["s_old"]
-    if concentric:
+    if concentric and rr >= MATTE_MIN_R:
         # premium cutouts: hand and logo edges unmixed against their own
         # colour beside them, so no rim of the old dial is left round them
         km, ok, Bl = _matte(M["b_lin"], M["s_old"], solid | logo, part, rr)
