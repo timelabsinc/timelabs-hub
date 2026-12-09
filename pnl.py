@@ -17,9 +17,10 @@ Where each line comes from:
                  orders are left out.
   Cost of sales  each order's own supplier_cost where the build supplier
                  entered one, in the month the watch sold; plus every China
-                 supplier bill in the Ledger, in the month of the bill. An
-                 order with no cost in a month with no China bill takes the
-                 average billed build (see _cost_orders).
+                 supplier bill in the Ledger, in the month of the bill. The
+                 two never overlap: the build supplier charges less for a
+                 watch whose parts were already paid for in China. An order
+                 he has not billed yet takes his average (see _cost_orders).
   Bank FX        the gap between the market rate and what a dollar really
                  cost, split OUT of the cost rather than added on top.
   Everything else  typed in by hand (the `expenses` table) — courier, gateway
@@ -149,15 +150,12 @@ def _invoices(db_path, months, notes, market, first_ym):
     parts, the bill's own shipping plus any freight and customs under freight,
     and what the bank took above the market rate under bank. Bills dated
     before the first recorded sale bought watches whose sales are not in this
-    system, so they are reported, not charged.
-
-    Returns the months that carry a China bill."""
-    bill_months = set()
+    system, so they are reported, not charged."""
     conn = sqlite3.connect(db_path, timeout=5)
     try:
         cols = _cols(conn, "invoices")
         if not cols:
-            return bill_months
+            return
 
         def col(name, default="NULL"):
             return name if name in cols else default
@@ -203,25 +201,22 @@ def _invoices(db_path, months, notes, market, first_ym):
         m["freight"] += ship_inr + landing
         m["bank"] += bank
         m["bills"] += cost
-        bill_months.add(ym)
-    return bill_months
 
 
-def _cost_orders(sold, bill_months, months, notes, market):
-    """Put a cost on every sale. Working out a true cost per watch is not
-    practical (the owner's call), so:
+def _cost_orders(sold, months, notes, market):
+    """Put the build supplier's cost on every sale. He assembles every watch
+    and bills per build; when the owner has already paid the China supplier
+    for the parts he charges less, so his bills and hers add up and never
+    overlap (the owner, 2026-12-09). So:
 
-      the order's own supplier cost, where the build supplier entered one;
-      nothing, where the month has a China supplier bill — that bill is
-        already in the month and is what those watches cost, so adding an
-        average on top would count them twice;
-      otherwise the average of the builds that do have a cost, on the grounds
-        that an unbilled build will cost about what its neighbours did."""
+      the order's own supplier cost, where he has entered one;
+      otherwise the average of the builds that do have a cost, standing in
+        for the bill he has not written yet. Working out a true cost per
+        watch is not practical (the owner's call)."""
     known = [(o["cost"] * (USD_INR if o["ccy"] == "USD" else 1.0)) / o["qty"]
              for o in sold if o["cost"] is not None]
     avg_new = sum(known) / len(known) if known else None
     notes["avg_new_unit"] = round(avg_new, 2) if avg_new is not None else None
-    notes["covered_by_bills"] = 0
 
     for o in sold:
         m = months.setdefault(o["ym"], _blank())
@@ -244,8 +239,6 @@ def _cost_orders(sold, bill_months, months, notes, market):
                 add("bank", o["cost"] * (USD_INR - market))
             else:
                 add("parts", o["cost"])
-        elif o["ym"] in bill_months:
-            notes["covered_by_bills"] += 1
         elif avg_new is not None:
             est = avg_new * o["qty"]
             add("parts", est)
@@ -282,7 +275,7 @@ def compute(db_path=DB, suppliers_path=SUPPLIERS_DB, market=DEFAULT_MARKET, toda
     notes = {"unpriced_orders": 0, "invoices_without_inr": 0, "uncosted_orders": 0,
              "market_rate": market, "gst_rate": GST_RATE}
     errors = []
-    sold, bill_months = [], set()
+    sold = []
     try:
         sold = _sold_orders(db_path, notes)
     except sqlite3.Error as e:
@@ -290,10 +283,10 @@ def compute(db_path=DB, suppliers_path=SUPPLIERS_DB, market=DEFAULT_MARKET, toda
     first_ym = min((o["ym"] for o in sold), default=None)
     notes["first_month"] = first_ym
     try:
-        bill_months = _invoices(suppliers_path, months, notes, market, first_ym)
+        _invoices(suppliers_path, months, notes, market, first_ym)
     except sqlite3.Error as e:
         errors.append(f"invoices: {e}")
-    _cost_orders(sold, bill_months, months, notes, market)
+    _cost_orders(sold, months, notes, market)
     expenses = []
     try:
         expenses = _expenses(db_path, months)
@@ -529,8 +522,7 @@ PAGE_JS = r"""
     }
     $('stmt').innerHTML=h+'</tbody></table>';
     var n=D.notes, est=sum(ms,function(m){return m.est_orders;}), basis=[];
-    if(est) basis.push(est+' of the '+orders+' order(s) shown have no supplier cost and fall in a month with no China bill, so they use '+inr(n.avg_new_unit)+' a watch, the average of the builds that have a cost.');
-    if(n.covered_by_bills) basis.push(n.covered_by_bills+' order(s) across all time have no cost of their own but fall in a month with a China supplier bill; that bill is counted as their cost.');
+    if(est) basis.push(est+' of the '+orders+' order(s) shown have no build bill yet, so they use '+inr(n.avg_new_unit)+' a watch, the average of the builds already billed. The real figure replaces it when the bill is entered.');
     $('basis').textContent=basis.join(' ');
     var sc=$('stmt');sc.scrollLeft=sc.scrollWidth;
     renderExpenses();
@@ -663,7 +655,7 @@ def build():
     <section><h2>Statement</h2><div class="panel tscroll" id="stmt"><div class="empty" style="padding:22px">Loading…</div></div>
       <p class="pnl-note" id="chnote"></p>
       <p class="pnl-note" id="basis"></p>
-      <p class="pnl-note">A build with a supplier cost carries it in the month the watch sold. A China supplier bill is counted whole in the month it is dated, whether those watches have sold yet or not. A cost in dollars is valued at ₹{DEFAULT_MARKET:.0f}/USD, and what the bank charged above that (up to ₹{USD_INR:.0f}) is the Bank FX line. The GST switch treats every sale as GST-inclusive.</p>
+      <p class="pnl-note">A build carries its supplier bill in the month the watch sold. A China supplier bill is counted whole in the month it is dated, whether those watches have sold yet or not. A cost in dollars is valued at ₹{DEFAULT_MARKET:.0f}/USD, and what the bank charged above that (up to ₹{USD_INR:.0f}) is the Bank FX line. The GST switch treats every sale as GST-inclusive.</p>
     </section>
     <section><h2>Add an expense</h2>
       <form class="panel xform" id="xform">
