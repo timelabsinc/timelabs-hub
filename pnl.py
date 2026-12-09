@@ -91,7 +91,7 @@ def _cols(conn, table):
 def _blank():
     return {"rev_web": 0.0, "rev_direct": 0.0, "orders": 0,
             "parts": 0.0, "freight": 0.0, "bank": 0.0,
-            "est": 0.0, "est_orders": 0,
+            "est": 0.0, "est_orders": 0, "ch": {},
             "exp": {k: 0.0 for k, _, _ in CATEGORIES}}
 
 
@@ -141,7 +141,7 @@ def _sold_orders(db_path, notes):
             notes["unpriced_orders"] += 1
             continue
         qty = max(int(qty or 1), 1)
-        sold.append({"when": when, "ym": when[:7], "web": source == "website",
+        sold.append({"when": when, "ym": when[:7], "web": source == "website", "src": source.strip(),
                      "revenue": float(price) * qty, "qty": qty,
                      "cost": None if cost is None else float(cost), "ccy": ccy})
     return sold, costing_began
@@ -226,28 +226,39 @@ def _cost_orders(sold, costing_began, pool, months, notes, market):
 
     for o in sold:
         m = months.setdefault(o["ym"], _blank())
+        # The same figures again per sales channel (the order's `source`), so
+        # the page can filter by channel. Only what belongs to an order is
+        # split; supplier-bill freight and typed expenses are per month.
+        c = m["ch"].setdefault(o["src"], {"orders": 0, "revenue": 0.0, "parts": 0.0,
+                                          "freight": 0.0, "bank": 0.0,
+                                          "est": 0.0, "est_orders": 0})
+
+        def add(key, amount):
+            m[key] += amount
+            c[key] += amount
         m["rev_web" if o["web"] else "rev_direct"] += o["revenue"]
-        m["orders"] += 1
+        c["revenue"] += o["revenue"]
+        add("orders", 1)
         if o["cost"] is not None:
             if o["ccy"] == "USD":
-                m["parts"] += o["cost"] * market
-                m["bank"] += o["cost"] * (USD_INR - market)
+                add("parts", o["cost"] * market)
+                add("bank", o["cost"] * (USD_INR - market))
             else:
-                m["parts"] += o["cost"]
+                add("parts", o["cost"])
             continue
         use_old = old_unit if (is_old(o) or avg_new is None) else None
         if use_old:
             for k in ("parts", "freight", "bank"):
-                m[k] += use_old[k] * o["qty"]
+                add(k, use_old[k] * o["qty"])
             est = sum(use_old.values()) * o["qty"]
         elif avg_new is not None:
             est = avg_new * o["qty"]
-            m["parts"] += est
+            add("parts", est)
         else:
             notes["uncosted_orders"] += 1
             continue
-        m["est"] += est
-        m["est_orders"] += 1
+        add("est", est)
+        add("est_orders", 1)
 
 
 def _expenses(db_path, months):
@@ -312,6 +323,8 @@ def compute(db_path=DB, suppliers_path=SUPPLIERS_DB, market=DEFAULT_MARKET, toda
                         "est": round(m["est"], 2), "est_orders": m["est_orders"],
                         "gross": round(gross, 2),
                         "exp": {k: round(v, 2) for k, v in m["exp"].items()},
+                        "ch": {src: {k: round(v, 2) for k, v in c.items()}
+                               for src, c in m["ch"].items()},
                         "selling": round(selling, 2), "opex": round(opex, 2),
                         "net": round(gross - selling - opex, 2)})
     return {"months": out, "expenses": expenses[:200], "notes": notes, "errors": errors,
@@ -360,8 +373,15 @@ PAGE_CSS = """
   .xdel:hover{color:var(--bad);}
   .gsttog{display:inline-flex;align-items:center;gap:7px;font-size:13px;color:var(--body);cursor:pointer;}
   .gsttog input{accent-color:var(--accent);width:16px;height:16px;}
-  .seg{display:inline-flex;border:1px solid var(--border);border-radius:var(--r-s);overflow:hidden;}
-  .seg button{background:var(--card);color:var(--muted);border:0;padding:7px 12px;font-size:13px;cursor:pointer;}
+  .seg{display:inline-flex;border:1px solid var(--border);border-radius:var(--r-s);overflow-x:auto;max-width:100%;}
+  .seg button{background:var(--card);color:var(--muted);border:0;padding:7px 12px;font-size:13px;cursor:pointer;
+    white-space:nowrap;flex:none;}
+  .pnl-bar{display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px;margin-top:10px;}
+  .pnl-pick,.pnl-custom label{display:inline-flex;align-items:center;gap:7px;font-size:13px;color:var(--body);}
+  .pnl-custom{display:inline-flex;flex-wrap:wrap;gap:8px 12px;}
+  .pnl-custom[hidden],.pnl-pick[hidden]{display:none;}
+  .pnl-pick select,.pnl-custom input{font-size:13px;border:1px solid var(--border);border-radius:var(--r-s);
+    background:var(--card);color:var(--ink);padding:6px 9px;}
   .seg button.on{background:var(--accent-bg);color:var(--ink);font-weight:650;}
   @media(max-width:760px){.xform{grid-template-columns:1fr 1fr;}.xform .wide{grid-column:1/-1;}
     /* the label column is pinned, so on a phone it must stay narrow enough
@@ -372,16 +392,63 @@ PAGE_CSS = """
 
 PAGE_JS = r"""
 (function(){
-  var API='/ops/agent/api', D=null, range=12, gst=false;
-  try{gst=localStorage.getItem('pnl-gst')==='1';}catch(e){}
+  var API='/ops/agent/api', D=null, gst=false;
+  // What the page is showing: period, custom from/to, grouping, channel, expense category.
+  var V={p:'12',from:'',to:'',g:'m',ch:'',xc:''};
+  try{gst=localStorage.getItem('pnl-gst')==='1';
+    var saved=JSON.parse(localStorage.getItem('pnl-view')||'{}');
+    Object.keys(V).forEach(function(k){if(typeof saved[k]==='string') V[k]=saved[k];});}catch(e){}
+  function keep(){try{localStorage.setItem('pnl-view',JSON.stringify(V));}catch(e){}}
   function $(id){return document.getElementById(id);}
   function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){
     return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
   function inr(n){var v=Math.round(n||0);return (v<0?'−':'')+'₹'+Math.abs(v).toLocaleString('en-IN');}
-  function monthLabel(ym){var p=ym.split('-');
-    return ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][+p[1]-1]+' '+p[0].slice(2);}
+  var MON=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+  function monthLabel(ym){var p=ym.split('-');return MON[+p[1]-1]+' '+p[0].slice(2);}
   function sum(ms,f){return ms.reduce(function(a,m){return a+f(m);},0);}
   function pct(a,b){return b?Math.round(a/b*100)+'%':'—';}
+
+  // ---- which months, seen through which channel, added up into which columns
+  function picked(all){
+    if(!all.length||V.p==='all') return all;
+    var last=all[all.length-1].month;
+    if(V.p==='fy'){var y=+last.slice(0,4), start=(+last.slice(5,7)>=4?y:y-1)+'-04';
+      return all.filter(function(m){return m.month>=start;});}
+    if(V.p==='custom'){var a=V.from||all[0].month, b=V.to||last;
+      if(a>b){var t=a;a=b;b=t;}
+      return all.filter(function(m){return m.month>=a&&m.month<=b;});}
+    return all.slice(-(+V.p||12));
+  }
+  var PER_ORDER=['orders','revenue','parts','freight','bank','est','est_orders'];
+  function view(m){
+    if(!V.ch) return m;
+    var o={month:m.month,rev_web:0,rev_direct:0,selling:0,opex:0,exp:{}};
+    PER_ORDER.forEach(function(f){o[f]=0;});
+    Object.keys(m.ch||{}).forEach(function(k){
+      if(V.ch==='direct'?k==='website':('s:'+k)!==V.ch) return;
+      PER_ORDER.forEach(function(f){o[f]+=m.ch[k][f]||0;});});
+    o.cogs=o.parts+o.freight+o.bank;o.gross=o.revenue-o.cogs;o.net=o.gross;
+    return o;
+  }
+  var NUM=['orders','rev_web','rev_direct','revenue','parts','freight','bank','cogs','est','est_orders','gross','selling','opex','net'];
+  function bucketOf(ym){
+    var y=+ym.slice(0,4), mo=+ym.slice(5,7);
+    if(V.g==='q'){var q=Math.floor((mo-1)/3);
+      return {k:y+'q'+q,label:MON[q*3]+'–'+MON[q*3+2]+' '+String(y).slice(2)};}
+    if(V.g==='y'){var fy=mo>=4?y:y-1;
+      return {k:'fy'+fy,label:'FY '+String(fy).slice(2)+'-'+String(fy+1).slice(2)};}
+    return {k:ym,label:monthLabel(ym)};
+  }
+  function grouped(ms){
+    var out=[],by={};
+    ms.forEach(function(m){
+      var b=bucketOf(m.month), o=by[b.k];
+      if(!o){o=by[b.k]={label:b.label,exp:{}};NUM.forEach(function(f){o[f]=0;});out.push(o);}
+      NUM.forEach(function(f){o[f]+=m[f]||0;});
+      Object.keys(m.exp||{}).forEach(function(c){o.exp[c]=(o.exp[c]||0)+m.exp[c];});});
+    return out;
+  }
+  function chanName(k){return k==='website'?'Website':(k?k.charAt(0).toUpperCase()+k.slice(1):'No source set');}
 
   function row(label,ms,f,opt){
     opt=opt||{};
@@ -398,7 +465,7 @@ PAGE_JS = r"""
   }
 
   function render(){
-    var all=D.months, ms=range?all.slice(-range):all, cats=D.categories;
+    var all=D.months, sel=picked(all), ms=grouped(sel.map(view)), cats=D.categories, chan=!!V.ch;
     var warn=[];
     if(D.notes.unpriced_orders) warn.push(D.notes.unpriced_orders+' order(s) have no price and are not in revenue — add the price on the order form.');
     if(D.notes.invoices_without_inr) warn.push(D.notes.invoices_without_inr+' supplier invoice(s) have no rupee amount yet, so their bank cost is missing.');
@@ -406,55 +473,68 @@ PAGE_JS = r"""
     if(D.notes.unallocated_pool) warn.push(inr(D.notes.unallocated_pool)+' of old supplier invoices is not in this statement: '+(D.notes.pool_spread_over?'only '+D.notes.pool_spread_over+' watch(es) sold in that period without a cost, too few to carry it, so they take the newer average.':'every order from that period already has its own cost.'));
     if(D.errors&&D.errors.length) warn.push('Some data could not be read: '+D.errors.join('; '));
     $('warn').innerHTML=warn.map(function(w){return '<div class="pnl-warn">'+esc(w)+'</div>';}).join('');
+    $('chnote').textContent=chan?'Showing one channel. Supplier-bill freight and the expenses you type in are recorded per month, not per order, so this view stops before them.':'';
 
-    if(!ms.length){$('kpis').innerHTML='';
-      $('stmt').innerHTML='<div class="empty" style="padding:22px">Nothing to report yet — no orders, invoices or expenses.</div>';
+    if(!ms.length){$('kpis').innerHTML='';$('basis').textContent='';
+      $('stmt').innerHTML='<div class="empty" style="padding:22px">'+(all.length?'No months in this range — widen the dates.':'Nothing to report yet — no orders, invoices or expenses.')+'</div>';
       renderExpenses();return;}
 
-    var gf=gst?D.notes.gst_rate/(100+D.notes.gst_rate):0;
+    var gf=gst&&!chan?D.notes.gst_rate/(100+D.notes.gst_rate):0;
     function gstOf(m){return m.revenue*gf;}
     function netOf(m){return m.net-gstOf(m);}
     function exGst(m){return m.revenue-gstOf(m);}
     var rev=sum(ms,function(m){return m.revenue;}), gross=sum(ms,function(m){return m.gross;}),
-        net=sum(ms,netOf), cur=all[all.length-1];
-    var span=range&&all.length>range?'last '+range+' months':'all '+ms.length+' month(s)';
-    $('kpis').innerHTML=[
-      ['Revenue',inr(rev),span+' · '+sum(ms,function(m){return m.orders;})+' orders'],
-      ['Gross profit',inr(gross),pct(gross,rev)+' of revenue'],
-      [gst?'Net profit after GST':'Net profit',inr(net),pct(net,sum(ms,exGst))+' of revenue'+(gst?' ex GST':'')],
-      [monthLabel(cur.month)+' so far',inr(netOf(cur)),'on '+inr(cur.revenue)+' revenue']
-    ].map(function(k){return '<div class="kpi"><div class="kpi-top"><span class="label">'+esc(k[0])+
+        net=sum(ms,netOf), orders=sum(ms,function(m){return m.orders;});
+    var first=sel[0].month, lastSel=sel[sel.length-1].month;
+    var span=(first===lastSel?monthLabel(first):monthLabel(first)+' – '+monthLabel(lastSel));
+    var cur=view(sel[sel.length-1]), isNow=lastSel===all[all.length-1].month;
+    var cards=[['Revenue',inr(rev),span+' · '+orders+' orders']];
+    if(chan) cards.push(['Builds & parts',inr(sum(ms,function(m){return m.cogs;})),pct(sum(ms,function(m){return m.cogs;}),rev)+' of revenue'],
+      ['Profit before freight & expenses',inr(gross),pct(gross,rev)+' of revenue']);
+    else cards.push(['Gross profit',inr(gross),pct(gross,rev)+' of revenue'],
+      [gst?'Net profit after GST':'Net profit',inr(net),pct(net,sum(ms,exGst))+' of revenue'+(gst?' ex GST':'')]);
+    cards.push(isNow&&sel.length>1?[monthLabel(lastSel)+' so far',inr(netOf(cur)),'on '+inr(cur.revenue)+' revenue']
+      :['Average order',inr(orders?rev/orders:0),orders+' orders in this range']);
+    $('kpis').innerHTML=cards.map(function(k){return '<div class="kpi"><div class="kpi-top"><span class="label">'+esc(k[0])+
       '</span></div><div class="val num">'+k[1]+'</div><div class="ctx">'+esc(k[2])+'</div></div>';}).join('');
 
     var h='<table class="pnl"><thead><tr><th></th>'+ms.map(function(m){
-      return '<th class="n">'+monthLabel(m.month)+'</th>';}).join('')+'<th class="n sum">Total</th></tr></thead><tbody>';
+      return '<th class="n">'+esc(m.label)+'</th>';}).join('')+'<th class="n sum">Total</th></tr></thead><tbody>';
     h+=row('Revenue',ms,function(m){return m.revenue;},{cls:'tot'});
-    h+=row('Website',ms,function(m){return m.rev_web;},{cls:'sub'});
-    h+=row('Direct (form, WhatsApp, Instagram)',ms,function(m){return m.rev_direct;},{cls:'sub'});
+    if(!chan){
+      h+=row('Website',ms,function(m){return m.rev_web;},{cls:'sub'});
+      h+=row('Direct (form, WhatsApp, Instagram)',ms,function(m){return m.rev_direct;},{cls:'sub'});
+    }
+    h+='<tr class="pct"><td>Orders</td>'+ms.map(function(m){return '<td class="n num">'+m.orders+'</td>';}).join('')+
+      '<td class="n num sum">'+orders+'</td></tr>';
     h+=row('Builds & parts',ms,function(m){return m.parts;},{cost:1});
-    h+=row('Freight & customs',ms,function(m){return m.freight;},{cost:1});
-    h+=row('Bank FX & transfer',ms,function(m){return m.bank;},{cost:1});
+    if(!chan||sum(ms,function(m){return m.freight;}))
+      h+=row('Freight & customs',ms,function(m){return m.freight;},{cost:1});
+    if(!chan||sum(ms,function(m){return m.bank;}))
+      h+=row('Bank FX & transfer',ms,function(m){return m.bank;},{cost:1});
     if(sum(ms,function(m){return m.est;}))
-      h+=row('of the three lines above, estimated from averages',ms,function(m){return m.est;},{cost:1,cls:'sub'});
-    h+=row('Gross profit',ms,function(m){return m.gross;},{cls:'tot'});
-    h+=pctRow('Gross margin',ms,function(m){return m.gross;});
-    cats.forEach(function(c){
-      h+=row(c.label,ms,function(m){return m.exp[c.key]||0;},{cost:1});});
-    h+=row('Net profit',ms,function(m){return m.net;},{cls:'tot'});
-    h+=pctRow('Net margin',ms,function(m){return m.net;});
-    if(gst){
-      h+=row('GST inside sales ('+D.notes.gst_rate+'%)',ms,gstOf,{cost:1});
-      h+=row('Net profit after GST',ms,netOf,{cls:'tot'});
-      h+='<tr class="pct"><td>Net margin, ex GST</td>'+ms.map(function(m){
-        return '<td class="n num">'+pct(netOf(m),exGst(m))+'</td>';}).join('')+
-        '<td class="n num sum">'+pct(net,sum(ms,exGst))+'</td></tr>';
+      h+=row('of the cost lines above, estimated from averages',ms,function(m){return m.est;},{cost:1,cls:'sub'});
+    h+=row(chan?'Profit before freight & expenses':'Gross profit',ms,function(m){return m.gross;},{cls:'tot'});
+    h+=pctRow(chan?'Margin':'Gross margin',ms,function(m){return m.gross;});
+    if(!chan){
+      cats.forEach(function(c){
+        h+=row(c.label,ms,function(m){return m.exp[c.key]||0;},{cost:1});});
+      h+=row('Net profit',ms,function(m){return m.net;},{cls:'tot'});
+      h+=pctRow('Net margin',ms,function(m){return m.net;});
+      if(gst){
+        h+=row('GST inside sales ('+D.notes.gst_rate+'%)',ms,gstOf,{cost:1});
+        h+=row('Net profit after GST',ms,netOf,{cls:'tot'});
+        h+='<tr class="pct"><td>Net margin, ex GST</td>'+ms.map(function(m){
+          return '<td class="n num">'+pct(netOf(m),exGst(m))+'</td>';}).join('')+
+          '<td class="n num sum">'+pct(net,sum(ms,exGst))+'</td></tr>';
+      }
     }
     $('stmt').innerHTML=h+'</tbody></table>';
-    var n=D.notes, est=sum(all,function(m){return m.est_orders;}), basis=[];
+    var n=D.notes, est=sum(ms,function(m){return m.est_orders;}), basis=[];
     if(est){
       if(n.avg_old_unit!=null) basis.push(inr(n.avg_old_unit)+' a watch'+(n.costing_began?' before '+n.costing_began:'')+' (old supplier invoices spread over the watches sold)');
       if(n.avg_new_unit!=null) basis.push(inr(n.avg_new_unit)+' a watch'+(n.costing_began&&n.avg_old_unit!=null?' since':'')+' (average of the builds that have a supplier cost)');
-      $('basis').textContent=est+' order(s) have no supplier cost of their own and use an average: '+basis.join('; ')+'.';
+      $('basis').textContent=est+' of the '+orders+' order(s) shown have no supplier cost of their own and use an average: '+basis.join('; ')+'.';
     } else $('basis').textContent='';
     var sc=$('stmt');sc.scrollLeft=sc.scrollWidth;
     renderExpenses();
@@ -462,12 +542,47 @@ PAGE_JS = r"""
 
   function renderExpenses(){
     var lab={};D.categories.forEach(function(c){lab[c.key]=c.label;});
-    var rows=D.expenses.map(function(e){
+    var sel=picked(D.months), a=sel.length?sel[0].month:'', b=sel.length?sel[sel.length-1].month:'';
+    var list=D.expenses.filter(function(e){var ym=String(e.spent_on||'').slice(0,7);
+      return (!V.xc||e.category===V.xc)&&a&&ym>=a&&ym<=b;});
+    var rows=list.map(function(e){
       return '<tr><td class="num">'+esc(e.spent_on)+'</td><td>'+esc(lab[e.category]||e.category)+
         '</td><td>'+esc(e.note||'—')+'</td><td class="n num">'+inr(e.amount_inr)+
         '</td><td class="n"><button class="xdel" data-id="'+(+e.id)+'" title="Remove this expense">Remove</button></td></tr>';
     }).join('');
-    $('xrows').innerHTML=rows||'<tr><td colspan="5" class="empty">No expenses entered yet.</td></tr>';
+    $('xrows').innerHTML=rows||'<tr><td colspan="5" class="empty">'+(D.expenses.length?'No expenses match these filters.':'No expenses entered yet.')+'</td></tr>';
+    $('xcount').textContent=D.expenses.length?list.length+' of '+D.expenses.length+' shown · '+
+      inr(sum(list,function(e){return +e.amount_inr||0;}))+(D.expenses.length>=200?' · only the latest 200 are listed here':''):'';
+  }
+
+  // ---- controls
+  function setOn(id,attr,val){Array.prototype.forEach.call($(id).children,function(c){
+    c.classList.toggle('on',c.getAttribute(attr)===val);});}
+  function fillChannels(){
+    var seen={};D.months.forEach(function(m){Object.keys(m.ch||{}).forEach(function(k){seen[k]=1;});});
+    var keys=Object.keys(seen).sort();
+    // An older server answer has no channel split; then there is nothing to offer.
+    if(!keys.length){$('chanwrap').hidden=true;V.ch='';return;}
+    var opts=[['','All channels']];
+    if(seen.website) opts.push(['s:website','Website']);
+    if(keys.some(function(k){return k!=='website';})) opts.push(['direct','Direct (everything else)']);
+    keys.forEach(function(k){if(k!=='website') opts.push(['s:'+k,'· '+chanName(k)]);});
+    if(!opts.some(function(o){return o[0]===V.ch;})) V.ch='';
+    $('chan').innerHTML=opts.map(function(o){return '<option value="'+esc(o[0])+'">'+esc(o[1])+'</option>';}).join('');
+    $('chanwrap').hidden=false;
+  }
+  function sync(){
+    setOn('range','data-p',V.p);setOn('group','data-g',V.g);
+    $('custom').hidden=V.p!=='custom';
+    if(D&&D.months.length){
+      var lo=D.months[0].month, hi=D.months[D.months.length-1].month;
+      $('from').min=$('to').min=lo;$('from').max=$('to').max=hi;
+      $('from').value=V.from||lo;$('to').value=V.to||hi;
+    }
+    $('chan').value=V.ch;$('xf-cat').value=V.xc;
+    $('gstwrap').style.opacity=V.ch?'.45':'';
+    keep();
+    if(D) render();
   }
 
   async function call(path,body){
@@ -478,7 +593,7 @@ PAGE_JS = r"""
     return d;
   }
   async function load(){
-    try{D=await call('/pnl');render();}
+    try{D=await call('/pnl');fillChannels();sync();}
     catch(e){$('kpis').innerHTML='';
       $('stmt').innerHTML='<div class="empty" style="padding:22px">'+esc(e.message)+'</div>';}
   }
@@ -505,11 +620,14 @@ PAGE_JS = r"""
     try{localStorage.setItem('pnl-gst',gst?'1':'0');}catch(e){}
     if(D) render();});
   $('range').addEventListener('click',function(ev){
-    var b=ev.target.closest('button');if(!b||!D) return;
-    range=+b.dataset.n;
-    Array.prototype.forEach.call(this.children,function(c){c.classList.toggle('on',c===b);});
-    render();
-  });
+    var b=ev.target.closest('button');if(!b) return;V.p=b.getAttribute('data-p');sync();});
+  $('group').addEventListener('click',function(ev){
+    var b=ev.target.closest('button');if(!b) return;V.g=b.getAttribute('data-g');sync();});
+  $('from').addEventListener('change',function(){V.from=this.value;V.p='custom';sync();});
+  $('to').addEventListener('change',function(){V.to=this.value;V.p='custom';sync();});
+  $('chan').addEventListener('change',function(){V.ch=this.value;sync();});
+  $('xf-cat').addEventListener('change',function(){V.xc=this.value;sync();});
+  sync();
   load();
 })();
 """
@@ -534,14 +652,20 @@ def build():
       <h1 class="page-title">P&amp;L</h1>
       <p class="page-sub">What came in, what it cost, and what was left — month by month.</p>
       <div class="head-controls">
-        <div class="seg" id="range"><button data-n="12" class="on">12 months</button><button data-n="0">All time</button></div>
-        <label class="gsttog"><input type="checkbox" id="gst"> Take out GST ({GST_RATE:.0f}%)</label>
+        <div class="seg" id="range"><button data-p="1">This month</button><button data-p="3">3 months</button><button data-p="6">6 months</button><button data-p="12" class="on">12 months</button><button data-p="fy">This financial year</button><button data-p="all">All time</button><button data-p="custom">Custom</button></div>
+        <span class="pnl-custom" id="custom" hidden><label>From <input type="month" id="from"></label><label>To <input type="month" id="to"></label></span>
+      </div>
+      <div class="pnl-bar">
+        <div class="seg" id="group"><button data-g="m" class="on">By month</button><button data-g="q">By quarter</button><button data-g="y">By year</button></div>
+        <label class="pnl-pick" id="chanwrap" hidden>Channel <select id="chan"></select></label>
+        <label class="gsttog" id="gstwrap"><input type="checkbox" id="gst"> Take out GST ({GST_RATE:.0f}%)</label>
         <span class="refreshed num">figures are live · page built {generated}</span>
       </div>
     </div>
     <div id="warn"></div>
     <section><div class="kpis" id="kpis"></div></section>
     <section><h2>Statement</h2><div class="panel tscroll" id="stmt"><div class="empty" style="padding:22px">Loading…</div></div>
+      <p class="pnl-note" id="chnote"></p>
       <p class="pnl-note" id="basis"></p>
       <p class="pnl-note">Each sale carries its cost in the month it sold. A cost entered in dollars is valued at ₹{DEFAULT_MARKET:.0f}/USD, and what the bank charged above that (up to ₹{USD_INR:.0f}) is the Bank FX line. The GST switch treats every sale as GST-inclusive.</p>
     </section>
@@ -555,7 +679,10 @@ def build():
       </form>
       <p class="pnl-note" id="x-msg" role="status" aria-live="polite"></p>
     </section>
-    <section><h2>Expenses entered</h2><div class="panel tscroll"><table>
+    <section><h2>Expenses entered</h2>
+      <div class="pnl-bar" style="margin:0 0 10px"><label class="pnl-pick">Category <select id="xf-cat"><option value="">All categories</option>{opts}</select></label>
+        <span class="pnl-note" id="xcount" style="margin:0"></span></div>
+      <div class="panel tscroll"><table>
       <thead><tr><th>Date</th><th>Category</th><th>Note</th><th class="n">Amount</th><th></th></tr></thead>
       <tbody id="xrows"></tbody></table></div></section>
     {hub_footer()}
