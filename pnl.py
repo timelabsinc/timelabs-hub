@@ -66,6 +66,10 @@ GST_RATE = 18.0
 # Storefront orders whose money went back; they are not revenue.
 DEAD_FINANCIAL = ("refunded", "voided")
 
+# The old parts invoices are spread over the early sales only while that gives
+# a believable cost per watch: at most this many times the average real build.
+OLD_AVG_CEILING = 3
+
 
 def ensure_schema(conn):
     conn.execute("""CREATE TABLE IF NOT EXISTS expenses (
@@ -208,7 +212,13 @@ def _cost_orders(sold, costing_began, pool, months, notes, market):
     old_units = sum(o["qty"] for o in sold if o["cost"] is None and is_old(o))
     pool_total = sum(pool.values())
     old_unit = {k: v / old_units for k, v in pool.items()} if old_units and pool_total else None
-    if pool_total and not old_units:
+    if old_unit and avg_new and sum(old_unit.values()) > OLD_AVG_CEILING * avg_new:
+        # Too few early sales to carry the old invoices: on the live data one
+        # watch was handed all of them (about 22 lakh). Those sales take the
+        # newer average instead and the invoices are reported, not charged.
+        notes["pool_spread_over"] = old_units
+        old_unit = None
+    if pool_total and not old_unit:
         notes["unallocated_pool"] = round(pool_total, 2)
     notes["avg_old_unit"] = round(sum(old_unit.values()), 2) if old_unit else None
     notes["avg_new_unit"] = round(avg_new, 2) if avg_new is not None else None
@@ -393,7 +403,7 @@ PAGE_JS = r"""
     if(D.notes.unpriced_orders) warn.push(D.notes.unpriced_orders+' order(s) have no price and are not in revenue — add the price on the order form.');
     if(D.notes.invoices_without_inr) warn.push(D.notes.invoices_without_inr+' supplier invoice(s) have no rupee amount yet, so their bank cost is missing.');
     if(D.notes.uncosted_orders) warn.push(D.notes.uncosted_orders+' order(s) carry no cost at all — there is no supplier cost and nothing to average from yet.');
-    if(D.notes.unallocated_pool) warn.push(inr(D.notes.unallocated_pool)+' of old supplier invoices is not in this statement: every order from that period already has its own cost.');
+    if(D.notes.unallocated_pool) warn.push(inr(D.notes.unallocated_pool)+' of old supplier invoices is not in this statement: '+(D.notes.pool_spread_over?'only '+D.notes.pool_spread_over+' watch(es) sold in that period without a cost, too few to carry it, so they take the newer average.':'every order from that period already has its own cost.'));
     if(D.errors&&D.errors.length) warn.push('Some data could not be read: '+D.errors.join('; '));
     $('warn').innerHTML=warn.map(function(w){return '<div class="pnl-warn">'+esc(w)+'</div>';}).join('');
 
