@@ -30,6 +30,7 @@
 - Customer outbound parcels are separate from supplier/inbound shipments. Never reuse `orders.tracking_code`, `shipments`, or the redacted build-supplier queue for customer delivery.
 - Network 21 works only in the private `Network 21 Dispatch` Google Sheet. Never grant the partner a Labs OS role. In that Sheet only status, tracking ID, Network 21 cost, and partner note round-trip; Labs OS owns every identity, address, route, label, and order-link field.
 - Do not backfill outbound cost/profit tracking. Pre-launch orders remain blank until staff adds a parcel or direct cost; new orders are enrolled automatically.
+- Exception, by the owner's choice (2026-12-09): the 148 orders moved over from Airtable (#239-#386, listed in `airtable_imports`) are enrolled, so their collected and due show in the Operations Master. Do not un-enrol them. Airtable is retired for orders; never import it again.
 - Shipping-label PDFs stay private under `data/order-photos/<order-id>/shipping-labels/` and are served through the Orders role check. The partner receives only the app-created Drive copy in its private folder.
 
 ## Verification

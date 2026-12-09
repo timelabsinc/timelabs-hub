@@ -96,6 +96,7 @@ ORDERS_MASTER_HEADERS = [
     "Full Address", "Pincode", "Product", "Qty", "Order Value (INR)",
     "Order Value Basis", "Collected (INR)", "Due (INR)",
     "Customer Payment Completeness",
+    "Payment Accounts", "Payment Account Note",
     "Supplier Cost Raw Total",
     "Supplier Cost Currency", "FX Basis", "Supplier Incurred (INR)",
     "Supplier COGS Paid Allocation (INR)",
@@ -764,6 +765,23 @@ def _order_summaries(conn):
 
 def _operation_rows(conn):
     summaries, parcels = _order_summaries(conn)
+    # Which account each customer payment went to (SM/MK/TL/TM). Orders
+    # moved over from Airtable whose account was never written were filed
+    # under TL by the owner's choice (2026-12-09) and say so in the note.
+    accounts = defaultdict(list)
+    if _columns(conn, "order_customer_receipts"):
+        for row in conn.execute(
+                "SELECT order_id, kind, account_code FROM order_customer_receipts "
+                "ORDER BY order_id, kind"):
+            accounts[row["order_id"]].append(f"{row['kind'].title()}: {row['account_code']}")
+    unsure = {}
+    if _columns(conn, "airtable_imports"):
+        for row in conn.execute(
+                "SELECT order_id, account_unsure FROM airtable_imports "
+                "WHERE COALESCE(account_unsure,'')<>''"):
+            kinds = " and ".join(row["account_unsure"].split(","))
+            unsure[row["order_id"]] = (
+                f"Not sure: the {kinds} account was not recorded in Airtable, filed under TL")
     orders_rows = []
     item_rows = []
     supplier_rows = []
@@ -796,6 +814,8 @@ def _operation_rows(conn):
                 if not summary["tracked"] else
                 ("Complete" if summary["collection_known"] else
                  "Unknown — exact Shopify net payment not backfilled")),
+            "Payment Accounts": "; ".join(accounts.get(order["id"], [])),
+            "Payment Account Note": unsure.get(order["id"], ""),
             "Supplier Cost Raw Total": supplier["raw"],
             "Supplier Cost Currency": supplier["currency"],
             "FX Basis": supplier["fx_basis"],

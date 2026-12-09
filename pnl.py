@@ -45,7 +45,6 @@ SUPPLIERS_DB = "/root/ops-dashboard/data/suppliers.db"
 OUT = "/var/www/ops/pnl.html"
 # The orders kept in Airtable before Labs OS existed (Mar-May 2026), saved here
 # without names, phones or addresses. Refreshed by hand from Airtable.
-AIRTABLE_ORDERS = "/root/ops-dashboard/data/airtable_orders.json"
 # Sales records start with order 1001 on 6 Mar 2026. Supplier bills dated
 # earlier paid for watches whose sales are not recorded, so neither side of
 # anything before this month is counted.
@@ -127,6 +126,12 @@ def _sold_orders(db_path, notes):
         has_receipts = bool(_cols(conn, "order_customer_receipts"))
         receipts = ("(SELECT COALESCE(SUM(amount_paise),0) FROM order_customer_receipts r "
                     "WHERE r.order_id=orders.id)") if has_receipts else "0"
+        # Orders imported from Airtable (airtable_import.py) say who made the
+        # watch; one Nancy made is costed by her bills, not the build average.
+        maker = ("(SELECT a.maker FROM airtable_imports a WHERE a.order_id=orders.id)"
+                 if _cols(conn, "airtable_imports") else "NULL")
+        imported = ("EXISTS(SELECT 1 FROM airtable_imports a WHERE a.order_id=orders.id)"
+                    if _cols(conn, "airtable_imports") else "0")
         rows = conn.execute(
             f"SELECT received_at, LOWER(COALESCE({col('source', chr(39) * 2)},'')), price_inr, "
             f"COALESCE(quantity,1), LOWER(COALESCE(status,'')), "
@@ -136,16 +141,21 @@ def _sold_orders(db_path, notes):
             f"COALESCE({col('local_hidden', '0')},0), "
             f"NULLIF(TRIM(COALESCE({col('shopify_cancelled_at', 'NULL')},'')),''), "
             f"{col('sale_total_paise', 'NULL')}, COALESCE({col('shopify_collected_paise', '0')},0), "
-            f"{receipts} FROM orders WHERE received_at IS NOT NULL").fetchall()
+            f"{receipts}, {maker}, {imported} FROM orders WHERE received_at IS NOT NULL").fetchall()
     finally:
         conn.close()
     sold = []
     for (when, source, price, qty, status, fin_status, is_stock, cost, ccy,
-         hidden, shop_cancelled, sale_total, collected, entered) in rows:
+         hidden, shop_cancelled, sale_total, collected, entered, made_by, imp) in rows:
         if len(when or "") < 7:
             continue
         if (is_stock or hidden or shop_cancelled or status == "cancelled"
                 or fin_status in DEAD_FINANCIAL):
+            continue
+        if when[:7] < RECORDS_BEGIN:
+            # Supplier bills from before then are not charged either, so the
+            # sales are left out to match (a few late-2025 Airtable orders).
+            notes["airtable_before_records"] += 1
             continue
         qty = max(int(qty or 1), 1)
         if sale_total is not None:
@@ -155,45 +165,13 @@ def _sold_orders(db_path, notes):
         else:
             # A sale with no price typed in. Counting it as zero would quietly
             # understate the month, so it is reported rather than hidden.
-            notes["unpriced_orders"] += 1
+            notes["airtable_unpriced" if imp else "unpriced_orders"] += 1
             continue
+        notes["airtable_orders"] += 1 if imp else 0
         sold.append({"when": when, "ym": when[:7], "web": source == "website", "src": source.strip(),
-                     "revenue": revenue, "qty": qty, "maker": "",
+                     "revenue": revenue, "qty": qty, "maker": (made_by or "").strip().lower(),
                      "received": (collected + entered) / 100.0,
                      "cost": None if cost is None else float(cost), "ccy": ccy})
-    return sold
-
-
-def _airtable_orders(notes, path=AIRTABLE_ORDERS):
-    """The Airtable order list as sales. Disputed orders are left out;
-    archived ones are delivered orders that were tidied away, so they count.
-    An order with no date of its own is put on the day it was entered, which
-    matched the order date for every dated row (owner's go-ahead 2026-12-09)."""
-    import json
-    try:
-        with open(path) as f:
-            snap = json.load(f)
-    except FileNotFoundError:
-        return []
-    notes["airtable_pulled_at"] = snap.get("pulled_at")
-    sold = []
-    for o in snap.get("orders", []):
-        when = str(o.get("date") or "")
-        if len(when) < 7 or o.get("status", "").lower() == "disputed":
-            continue
-        if when[:7] < RECORDS_BEGIN:
-            notes["airtable_before_records"] += 1
-            continue
-        if not o.get("price_inr"):
-            notes["airtable_unpriced"] += 1
-            continue
-        src = (o.get("source") or "").split(",")[0].strip().lower()
-        sold.append({"when": when, "ym": when[:7], "web": False, "src": src,
-                     "revenue": float(o["price_inr"]), "qty": 1,
-                     "received": float(o.get("received_inr") or 0),
-                     "maker": (o.get("maker") or "").strip().lower(),
-                     "cost": None, "ccy": "INR"})
-    notes["airtable_orders"] = len(sold)
     return sold
 
 
@@ -338,7 +316,7 @@ def compute(db_path=DB, suppliers_path=SUPPLIERS_DB, market=DEFAULT_MARKET, toda
     with no gaps, from the first month anything happened through this month."""
     months = {}
     notes = {"unpriced_orders": 0, "invoices_without_inr": 0, "uncosted_orders": 0,
-             "airtable_unpriced": 0, "airtable_before_records": 0,
+             "airtable_unpriced": 0, "airtable_before_records": 0, "airtable_orders": 0,
              "market_rate": market, "gst_rate": GST_RATE}
     errors = []
     sold = []
@@ -346,10 +324,6 @@ def compute(db_path=DB, suppliers_path=SUPPLIERS_DB, market=DEFAULT_MARKET, toda
         sold = _sold_orders(db_path, notes)
     except sqlite3.Error as e:
         errors.append(f"orders: {e}")
-    try:
-        sold += _airtable_orders(notes)
-    except (OSError, ValueError, KeyError, TypeError) as e:
-        errors.append(f"airtable orders: {e}")
     first_ym = min([o["ym"] for o in sold] + [RECORDS_BEGIN])
     notes["first_month"] = first_ym
     try:
@@ -598,8 +572,8 @@ PAGE_JS = r"""
     $('stmt').innerHTML=h+'</tbody></table>';
     var n=D.notes, est=sum(ms,function(m){return m.est_orders;}), basis=[];
     if(est) basis.push(est+' of the '+orders+' order(s) shown have no build bill yet, so they use '+inr(n.avg_new_unit)+' a watch, the average of the builds already billed. The real figure replaces it when the bill is entered.');
-    if(n.airtable_orders) basis.push(n.airtable_orders+' sale(s) from March to May 2026 come from the Airtable order list (copied '+(n.airtable_pulled_at||'')+'); '+(n.made_by_nancy||0)+' of them were made by Nancy, so her bills are their cost and no average is added.');
-    basis.push('Money received counts what Shopify collected, the payments entered on an order in Labs OS, and the advance and balance written in the Airtable list, each in the month the order was placed. Cash on delivery paid to the courier and payments never entered do not show, so "not yet received" also holds money that came in but was not recorded.');
+    if(n.airtable_orders) basis.push(n.airtable_orders+' sale(s) from March to May 2026 were moved over from the old Airtable order list; '+(n.made_by_nancy||0)+' of them were made by Nancy, so her bills are their cost and no average is added.');
+    basis.push('Money received counts what Shopify collected, the payments entered on an order in Labs OS, (the Airtable advance and balance came in as such payments), each in the month the order was placed. Cash on delivery paid to the courier and payments never entered do not show, so "not yet received" also holds money that came in but was not recorded.');
     $('basis').textContent=basis.join(' ');
     var sc=$('stmt');sc.scrollLeft=sc.scrollWidth;
     renderExpenses();
