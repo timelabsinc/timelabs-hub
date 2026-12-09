@@ -1,0 +1,12 @@
+25 4 * * * root /usr/local/bin/pg-backup.sh
+
+# RETIRED 2026-08-16. This cron entry was removed from /etc/cron.d/.
+# It did four things, and by August all four were dead or duplicated:
+#   1. pg_dumpall  - no Postgres cluster has ever run on this box.
+#   2. tar of /root/.hermes SOUL+memories+config - backup.py now stages this
+#      itself as hermes-brain/, through the off-site path that actually works.
+#   3. pruning of pg-*/hermes-*/*.tmp - only needed because step 1 and 2 made them.
+#   4. rclone sync to Drive - its token expired 2026-08-07 and it had failed
+#      every night since, 1204 errors into /root/backups/rclone.log that nothing
+#      read. This is what left the Hermes brain with no off-site copy for 9 days.
+# The script itself is still at /usr/local/bin/pg-backup.sh, unscheduled.

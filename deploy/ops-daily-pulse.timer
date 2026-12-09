@@ -1,0 +1,9 @@
+[Unit]
+Description=Send the Labs OS morning pulse at 09:00 IST daily
+
+[Timer]
+OnCalendar=*-*-* 09:00:00 Asia/Kolkata
+Persistent=true
+
+[Install]
+WantedBy=timers.target

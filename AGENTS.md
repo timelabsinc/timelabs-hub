@@ -25,6 +25,8 @@
 - Order photos live under `data/order-photos/<order-id>/` and are served only through role-checked endpoints.
 - Every order from every channel is logged locally. New orders start with `supplier_visible=0`; a person must explicitly send an order to the supplier queue.
 - Never hide an in-progress, shipped, billed, or assigned supplier order automatically.
+- The China supplier has no Labs role. She works from the public `/cn/<token>` page only, and everything sent to it or exported for her comes from the allowlist in `china_lib` (order number, chosen details, quantity, photos, the note typed for her). Never add a product title, `orders.notes`, a customer field or a selling price to that payload.
+- An order goes to one maker: Hannan (`supplier_visible=1`) or a China order, never both. Her link never writes the `orders` table; only staff actions move our orders.
 - Customer outbound parcels are separate from supplier/inbound shipments. Never reuse `orders.tracking_code`, `shipments`, or the redacted build-supplier queue for customer delivery.
 - Network 21 works only in the private `Network 21 Dispatch` Google Sheet. Never grant the partner a Labs OS role. In that Sheet only status, tracking ID, Network 21 cost, and partner note round-trip; Labs OS owns every identity, address, route, label, and order-link field.
 - Do not backfill outbound cost/profit tracking. Pre-launch orders remain blank until staff adds a parcel or direct cost; new orders are enrolled automatically.
@@ -36,6 +38,13 @@ For changed Python files:
 
 ```sh
 python3 -c "import ast, pathlib; [ast.parse(p.read_text(), filename=str(p)) for p in pathlib.Path('.').glob('*.py')]"
+```
+
+Run the whole test suite. There is no pytest on this box, so it runs through
+unittest discovery from the repo root:
+
+```sh
+/root/ops-dashboard/venv/bin/python -m unittest discover -s tests -t /root/ops-dashboard
 ```
 
 Regenerate affected pages, then extract and check emitted JavaScript with `node --check`. Run:

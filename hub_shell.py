@@ -14,7 +14,7 @@ import datetime
 import html
 
 # Mirrors agent_chat_server.ADMIN_EMAILS — keep in sync.
-ADMIN_EMAILS = ("timelabs.inc@gmail.com", "schezan.m@gmail.com")
+ADMIN_EMAILS = ("timelabs.inc@gmail.com", "schezan.m@gmail.com", "chatconvert12@gmail.com")
 
 
 # --------------------------------------------------------------------- helpers
@@ -229,6 +229,12 @@ HUB_STYLE = r"""
     font-size:10.5px;font-weight:600;background:none;border:none;cursor:pointer;transition:color .15s;}
   .appitem:hover{text-decoration:none;}
   .appitem .ic{width:21px;height:21px;}
+  /* Six items fit a 390px phone only if the labels stop competing for width. */
+  .appitem span:not(.ic){max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+  @media (max-width:400px){ .appitem{font-size:10px;padding:8px 2px;} }
+  /* Drop is off the phone bottom bar (too crowded); it stays in the desktop
+     pills and the Tools grid. drop_chrome.py mirrors this for Drop's own CSS. */
+  @media (max-width:759px){ .appitem[data-tool="drop"]{display:none;} }
   .appitem .ic svg{width:100%;height:100%;stroke:currentColor;fill:none;stroke-width:1.8;
     stroke-linecap:round;stroke-linejoin:round;}
   .appitem.active{color:var(--accent);}
@@ -237,10 +243,29 @@ HUB_STYLE = r"""
   body.is-admin .admin-only{display:flex;}
 
   /* ---- page head ---- */
-  .page-head{padding:6px 0 18px;}
-  .page-title{font-size:26px;font-weight:750;letter-spacing:-.02em;margin:0 0 2px;}
-  .page-sub{color:var(--muted);font-size:14px;margin:0 0 14px;}
+  /* Phone-first sizing. A 26px title plus a three-line tagline was eating the
+     top third of every tool before a single control appeared. The tagline is
+     kept, not hidden — some of them carry a real warning ("changes go live
+     immediately") — just tightened. Desktop gets the original scale back. */
+  .page-head{padding:2px 0 12px;}
+  .page-title{font-size:21px;font-weight:750;letter-spacing:-.02em;margin:0 0 2px;}
+  .page-sub{color:var(--muted);font-size:13px;margin:0 0 10px;}
   .head-controls{display:flex;align-items:center;gap:10px;flex-wrap:wrap;}
+  .head-line{display:flex;align-items:center;gap:12px;}
+  .head-line .seg{margin-left:auto;}
+  /* Home's first fold on a phone. The range picker earns its place, so it
+     moves up beside the title instead of taking a row of its own. What goes:
+     the tagline (it says nothing you don't know by the second visit) and the
+     Open Command button (Command is in the bottom bar AND behind the Ask Labs
+     button on every page — three doors into a tool opened 7 times in the last
+     fortnight). "refreshed" stays, shrunk: numbers you can't date are worse
+     than numbers you have to squint at. */
+  .home-head{padding:2px 0 12px;}
+  .home-head .page-title{font-size:21px;}
+  .home-head .page-sub{display:none;}
+  .home-head .head-controls{margin-top:6px;}
+  .home-head .refreshed{font-size:11px;}
+  .home-head .head-command{display:none;}
   .seg{display:inline-flex;background:var(--card-2);border:1px solid var(--border);border-radius:9px;padding:2px;}
   .seg button{border:none;background:transparent;color:var(--muted);font-size:12.5px;font-weight:600;
     padding:6px 12px;border-radius:7px;cursor:pointer;transition:all .15s var(--ease);}
@@ -557,6 +582,15 @@ HUB_STYLE = r"""
     .appitem.active{background:var(--card);color:var(--ink);box-shadow:var(--shadow);}
     .topbar{padding:20px 0 18px;}
     .kpis{grid-template-columns:repeat(4,minmax(0,1fr));}
+    .page-head{padding:6px 0 18px;}
+    .page-title{font-size:26px;}
+    .page-sub{font-size:14px;margin:0 0 14px;}
+    .home-head{padding:6px 0 18px;}
+    .home-head .page-title{font-size:26px;}
+    .home-head .page-sub{display:block;}
+    .home-head .head-controls{margin-top:0;}
+    .home-head .refreshed{font-size:12px;}
+    .home-head .head-command{display:inline-flex;}
     .face-nav{margin:0 0 22px;}
     .face-tabs,.searchrow{padding-left:0;padding-right:0;}
     .toast{bottom:24px;}
@@ -844,6 +878,13 @@ HUB_SCRIPT = r"""
     if(location.hash === '#key'){ if(document.body.classList.contains('is-admin')) keyOpen(); else initAccount().then(function(){ if(document.body.classList.contains('is-admin')) keyOpen(); }); }
     showTab((location.hash === '#key' ? '#overview' : (location.hash || '#overview')).slice(1));
     document.querySelectorAll('[data-countup]').forEach(countUp);
+    /* An order row is one link. On a phone the customer name's link is
+       stretched over the whole card by CSS; this covers the desktop table,
+       where a row cannot hold a stretched link safely. */
+    document.addEventListener('click', function(e){
+      var row = e.target.closest ? e.target.closest('.otable tr[data-href],.oo-row[data-href]') : null;
+      if(row && !e.target.closest('a,button')) location.href = row.getAttribute('data-href');
+    });
     initAccount();
     loadActivity();
   });
@@ -858,6 +899,13 @@ _ICONS = {
     "key": '<svg viewBox="0 0 24 24"><circle cx="8" cy="14" r="4"/><path d="M11 11l8-8M17 4l3 3M14 7l2 2"/></svg>',
     "tools": '<svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><path d="M17.5 14v7M14 17.5h7"/></svg>',
     "orders": '<svg viewBox="0 0 24 24"><path d="M6 2h9l4 4v16H6z"/><path d="M15 2v4h4M9 12h6M9 16h4"/></svg>',
+    "supplier": '<svg viewBox="0 0 24 24"><circle cx="12" cy="13" r="7"/>'
+                '<path d="M12 10v3l2 1.5"/><path d="M9.5 2h5"/><path d="M10 6V2.5M14 6V2.5"/></svg>',
+    "colourways": '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/>'
+                  '<path d="M12 7v5l3 2"/></svg>',
+    "dashboard": '<svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="9" rx="1.5"/>'
+                 '<rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/>'
+                 '<rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>',
 }
 
 
@@ -868,7 +916,26 @@ def _appnav(active="face", drop_ready=False):
         ("face", 'href="/ops/#overview"', "Home", ""),
         ("drop", drop_attr, "Drop", ""),
         ("orders", 'href="/ops/order-form.html"', "Orders", ""),
-        ("chat", 'href="/ops/command.html"', "Command", ""),
+        # Builds is the most-opened page on this box by a wide margin (81 loads
+        # in the fortnight to 2026-09-21, against 22 for Orders and 7 for
+        # Command) and until now it was the only daily tool with no nav entry,
+        # reachable only through the Tools grid. data-tool="supplier" means the
+        # existing role filter hides it from anyone without that tool, so this
+        # grants nothing — it just stops burying the thing we open most.
+        ("supplier", 'href="/ops/supplier.html"', "Builds", ""),
+        # Dashboard and Command left the bar on 3 Dec 2026 (Schezan: neither is
+        # needed in the main bar). Both have a tile in Tools; the Dashboard
+        # tile opens in its own tab, as the bar item did. Command stays in the
+        # markup, hidden, for one case: a role whose home page is Command
+        # (Creator) would otherwise have no way back to it from the bar.
+        # WHOAMI_JS and Drop's own filter show a data-home-only item when the
+        # signed-in role's home is that page.
+        ("chat", 'href="/ops/command.html" data-home-only hidden aria-hidden="true" tabindex="-1"',
+         "Command", ""),
+        # Colourways joined the bar on 4 Dec 2026 (Schezan asked for its button
+        # here). data-tool="colourways" lets the role filter hide it from anyone
+        # without that tool, like Builds above.
+        ("colourways", 'href="/ops/colourways.html"', "Colourways", ""),
         ("tools", 'href="/ops/tools.html"', "Tools", ""),
     ]
     out = []
@@ -885,7 +952,7 @@ def _appnav(active="face", drop_ready=False):
 # collective name is "Labs OS" (shown in the footer). One header for every page.
 SECTION_LABEL = {"face": "Home", "drop": "Drop", "ledger": "Ledger",
                  "chat": "Command", "tools": "Tools", "orders": "Orders",
-                 "board": "Board"}
+                 "board": "Board", "meetings": "Meetings", "colourways": "Colourways"}
 
 
 def role_preview_control():
@@ -974,6 +1041,12 @@ WHOAMI_JS = """
       return allowed.indexOf(k)>=0;
     }
     document.querySelectorAll('.appitem[data-tool]').forEach(function(a){
+      if(a.hasAttribute('data-home-only')){
+        if(can(a.dataset.tool)&&i.home===(a.getAttribute('href')||'').split('?')[0]){
+          a.hidden=false;a.removeAttribute('aria-hidden');a.removeAttribute('tabindex');
+        }
+        return;
+      }
       if(!can(a.dataset.tool)){a.hidden=true;a.setAttribute('aria-hidden','true');a.tabIndex=-1;}
     });
     document.querySelectorAll('.tcard[data-tool]').forEach(function(c){
@@ -1069,6 +1142,88 @@ ORDERS_CSS = r"""
   .sell-row{grid-template-columns:1fr 60px 40px;}
   .sell-rev{display:none;}
 }
+/* Home's orders table. Seven readable columns need about 900px. On a phone the table
+   scrolled sideways and the product was squeezed into a strip a few words
+   wide, which made one order as tall as the screen. Below 1024px each order
+   is three short lines instead: who and how much, what
+   they bought, then source, stage and time. The class sits on this one table,
+   so the shared table rules every other page uses are untouched. */
+.otable .o-when,.otable .o-ref,.otable .o-val{white-space:nowrap;}
+.otable .o-x{display:none;}
+/* The order's first reference photo. The square is there with or without an
+   image, so rows line up when an order has none. */
+.otable .o-pic{width:44px;padding-right:2px;}
+.otable .o-thumb{display:block;width:44px;height:44px;border-radius:7px;overflow:hidden;
+  border:1px solid var(--border);background:var(--card-2);}
+.otable .o-thumb img{width:100%;height:100%;object-fit:contain;display:block;}
+/* As a table, every column but the product has a set width, so the product,
+   which is the long text, gets all the room that is left. Left to the
+   browser, one over-long customer name squeezed it to a few words a line. */
+@media(min-width:1024px){
+  .otable{table-layout:fixed;}
+  .otable .o-pic{width:58px;padding-left:6px;padding-right:6px;}
+  .otable .o-when{width:136px;}
+  .otable .o-src{width:100px;}
+  .otable .o-cust{width:15%;overflow-wrap:anywhere;}
+  .otable .o-val{width:86px;}
+  .otable .o-qty{width:42px;}
+  .otable .o-stage{width:150px;white-space:nowrap;}
+}
+@media(max-width:1023px){
+  .otable,.otable tbody{display:block;}
+  .otable thead{display:none;}
+  .otable tr{display:flex;flex-wrap:wrap;align-items:baseline;gap:5px 7px;
+    padding:13px 0;border-bottom:1px solid var(--border);position:relative;}
+  .otable tr:first-child{padding-top:0;}
+  /* The photo sits beside the first two lines (name, product); the third
+     line runs the full width underneath it. */
+  .otable .o-pic{position:absolute;left:0;top:13px;padding:0;}
+  .otable tr:first-child .o-pic{top:0;}
+  .otable tr:last-child{border-bottom:none;padding-bottom:0;}
+  .otable td{display:block;padding:0;border:none;min-width:0;text-align:left;}
+  /* Two lines at most: a few hand-logged orders carry a whole address in the
+     name field, and one of them made a card a third of a screen tall. */
+  .otable .o-cust{order:1;flex:1 1 0;margin-left:54px;font-size:14.5px;font-weight:650;color:var(--ink);
+    overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;
+    -webkit-box-orient:vertical;overflow:hidden;}
+  .otable .o-val{order:2;font-size:14.5px;font-weight:700;color:var(--ink);}
+  .otable .o-prod{order:3;flex:0 0 calc(100% - 54px);margin-left:54px;line-height:1.4;display:-webkit-box;
+    -webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;}
+  .otable .o-src{order:4;}
+  .otable .osrc{padding:2px 6px;}
+  .otable .o-stage,.otable .o-qty,.otable .o-when{font-size:12px;color:var(--muted);}
+  /* The stage takes whatever the line has left and wraps inside its own box,
+     so a long stage name can never push the time down onto a line by itself. */
+  .otable .o-stage{order:5;flex:1 1 0;}
+  .otable .o-qty{order:6;}
+  .otable .o-qty.one{display:none;}
+  .otable .o-x{display:inline;}
+  .otable .o-when{order:7;}
+}
+/* Most phones are 360 to 393px wide, where "WhatsApp", "Ordered to supplier"
+   and a time do not fit side by side. There the source loses its pill and the
+   third line drops half a point, so the three still share one line. */
+@media(max-width:400px){
+  .otable .osrc{padding:0;background:none;}
+  .otable .o-stage,.otable .o-qty,.otable .o-when{font-size:11.5px;}
+}
+/* An order row on Home opens that order on the Orders page. The link is the
+   customer name (the product, in the Overview list). Where the row is a flex
+   box its ::after covers the whole row, so a tap anywhere works; the desktop
+   table row gets the same from a click handler in HUB_SCRIPT. */
+.otable tr[data-href],.oo-row[data-href]{cursor:pointer;}
+a.o-open,a.o-open:hover{color:inherit;text-decoration:none;}
+.oo-row[data-href]{position:relative;}
+.oo-row a.o-open::after{content:"";position:absolute;inset:0;}
+.oo-row[data-href]:active{opacity:.6;}
+.otable tr[data-href]:active{opacity:.6;}
+@media(min-width:1024px){
+  .otable tr[data-href]:hover td{background:var(--card-2);}
+}
+@media(max-width:1023px){
+  .otable tr[data-href] a.o-open::after{content:"";position:absolute;inset:0;}
+}
+a.o-open:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:3px;}
 """
 
 RTE_CSS = r"""
@@ -1182,6 +1337,21 @@ def verdict_banner(analysis):
     )
 
 
+# Opening Labs OS lands on the Orders list. A plain /ops/ with no #tab is a
+# fresh open: every in-app Home link carries #overview, and Home stamps a #tab
+# on its own address once loaded, so tapping Home or reloading it stays here.
+# The referrer test stops a loop for a role that cannot open Orders (the access
+# gate sends it back to /ops/). /ops/index.html always shows Home.
+OPEN_ON_ORDERS = (
+    "<script>(function(){try{var l=location;"
+    "if(l.pathname!=='/ops/'||l.hash)return;"
+    "var r=(document.referrer||'').split('#')[0].split('?')[0];"
+    "if(r===l.origin+'/ops/')return;"
+    "l.replace('/ops/order-form.html'+l.search);"
+    "}catch(e){}})();</script>"
+)
+
+
 def page(*, generated_at, lookback_days, source_status_html, kpi_html, verdict_html,
          funnel_html, channel_html, campaign_html, overview_orders_html, orders_html,
          plan_html, research_html, content_html, findings_html, health_html,
@@ -1199,6 +1369,7 @@ def page(*, generated_at, lookback_days, source_status_html, kpi_html, verdict_h
 <meta name="theme-color" content="#f8f8f7" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#111113" media="(prefers-color-scheme: dark)">
 <meta name="color-scheme" content="light dark">
+{OPEN_ON_ORDERS}
 <title>Labs Home — Labs OS</title>
 <style>{HUB_STYLE}</style>
 <script>{HUB_SCRIPT}</script>
@@ -1209,13 +1380,15 @@ def page(*, generated_at, lookback_days, source_status_html, kpi_html, verdict_h
   {hub_header("face")}
 
   <main>
-    <div class="page-head">
-      <h1 class="page-title">Home</h1>
+    <div class="page-head home-head">
+      <div class="head-line">
+        <h1 class="page-title">Home</h1>
+        <div class="seg">{rb(7, "7d")}{rb(30, "30d")}{rb(90, "90d")}</div>
+      </div>
       <p class="page-sub">What needs attention, what changed, and where to act next.</p>
       <div class="head-controls">
-        <div class="seg">{rb(7, "7d")}{rb(30, "30d")}{rb(90, "90d")}</div>
         <span class="refreshed num">refreshed {generated_at}</span>
-        <a class="btn primary" href="/ops/command.html">Open Command</a>
+        <a class="btn primary head-command" href="/ops/command.html">Open Command</a>
       </div>
     </div>
 

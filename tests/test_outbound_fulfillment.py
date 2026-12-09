@@ -669,9 +669,88 @@ class OrderSqlShapeTests(unittest.TestCase):
                     update_count += 1
         self.assertEqual(insert_counts, {
             "shopify_order_sync.py": 1,
-            "agent_chat_server.py": 2,
+            # /orders/create, /orders/bulk, the public order-link submit, and
+            # /supplier/create (2026-09-22) — the Builds page's own "Add build",
+            # the only insert reachable by a non-admin account. Its column list
+            # names no customer or price field at all, which is the property
+            # this count exists to make someone re-check.
+            "agent_chat_server.py": 4,
         })
         self.assertEqual(update_count, 1)
+
+
+class ShopifyCheckoutOptionsTests(unittest.TestCase):
+    """Size, bracelet and logo are the build brief; they must read exactly as
+    the customer chose them, even after the store renames an option."""
+
+    @staticmethod
+    def _variant(*pairs):
+        return {"selectedOptions": [{"name": n, "value": v} for n, v in pairs]}
+
+    def _line(self, title, *pairs, **extra):
+        item = {"title": "Watch", "currentQuantity": 1, "variantTitle": title,
+                "variant": self._variant(*pairs) if pairs else None}
+        item.update(extra)
+        return item
+
+    def test_options_are_labelled_from_a_matching_variant(self):
+        line = self._line("36 / Jubilee / SEIKO Logo", ("Size (mm)", "36"),
+                          ("Belt/Strap", "Jubilee"), ("Logo", "SEIKO Logo"))
+        self.assertEqual(shopify_order_sync._line_options(line),
+                         "36 mm · Jubilee · SEIKO Logo")
+
+    def test_purchase_snapshot_wins_over_a_later_rename(self):
+        line = self._line("36 / Jubilee / No Logo", ("Size (mm)", "36"),
+                          ("Belt/Strap", "Jubilee"), ("Logo", "TLCO Logo"))
+        self.assertEqual(shopify_order_sync._line_options(line),
+                         "36 mm · Jubilee · No Logo")
+
+    def test_deleted_or_restructured_variant_never_gets_a_guessed_label(self):
+        self.assertEqual(
+            shopify_order_sync._line_options(self._line("39 / Presidential")),
+            "39 · Presidential")
+        self.assertEqual(
+            shopify_order_sync._line_options(
+                self._line("Steel / 2", ("Material", "Steel"), ("Logo", "SEIKO"))),
+            "Steel · 2")
+
+    def test_value_containing_a_slash_stays_whole(self):
+        line = self._line("Black / Gold / 40", ("Colour", "Black / Gold"), ("Size", "40"))
+        self.assertEqual(shopify_order_sync._line_options(line),
+                         "Black / Gold · Size 40")
+
+    def test_default_or_missing_variant_is_empty(self):
+        self.assertEqual(shopify_order_sync._line_options(
+            self._line("Default Title", ("Title", "Default Title"))), "")
+        self.assertEqual(shopify_order_sync._line_options(self._line(None)), "")
+        self.assertEqual(shopify_order_sync._checkout_options({}), "")
+        self.assertEqual(shopify_order_sync._checkout_options({"lineItems": None}), "")
+
+    def test_order_summary_ignores_removed_lines_and_names_each_of_several(self):
+        size36 = self._line("36 / Jubilee", ("Size (mm)", "36"), ("Belt", "Jubilee"))
+        size39 = self._line("39 / Jubilee", ("Size (mm)", "39"), ("Belt", "Jubilee"))
+        removed = dict(size36, currentQuantity=0)
+        self.assertEqual(shopify_order_sync._checkout_options(
+            {"lineItems": {"nodes": [removed, size39]}}), "39 mm · Jubilee")
+        # a fully cancelled order still says what had been ordered
+        self.assertEqual(shopify_order_sync._checkout_options(
+            {"lineItems": {"nodes": [removed]}}), "36 mm · Jubilee")
+        two = [dict(size36, title="A"), dict(size39, title="B")]
+        self.assertEqual(shopify_order_sync._checkout_options(
+            {"lineItems": {"nodes": two}}),
+            "A: 36 mm · Jubilee + B: 39 mm · Jubilee")
+
+    def test_sync_schema_adds_the_options_column(self):
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY)")
+            conn.execute("INSERT INTO orders (id) VALUES (1)")
+            conn.commit()
+            shopify_order_sync._ensure_sync_schema(conn)
+            self.assertEqual(conn.execute(
+                "SELECT shopify_options FROM orders WHERE id=1").fetchone(), (None,))
+        finally:
+            conn.close()
 
 
 if __name__ == "__main__":

@@ -36,7 +36,7 @@ SERVICES = ["nginx", "oauth2-proxy", "ops-agent-chat", "drop", "ops-auth",
             "ops-dashboard-refresh", "fail2ban"]
 TIMERS = ["ops-dashboard.timer", "ops-order-sync.timer", "labs-backup.timer",
           "labs-health.timer", "labs-reddit-scan.timer",
-          "ops-network21-sheet-sync.timer"]
+          "ops-network21-sheet-sync.timer", "ops-meeting-intake.timer"]
 PROBES = [
     ("agent API", "http://127.0.0.1:8901/supplier/arrears",
      {"X-User-Email": "timelabs.inc@gmail.com"}, 200),
@@ -53,6 +53,10 @@ SHEET_MIRROR_STATE = os.path.join(BASE, "data", ".sheet-mirror-state.json")
 NETWORK21_SHEET_HEALTH = os.path.join(
     BASE, "data", ".network21-sheet-health.json")
 NETWORK21_MAX_AGE_MIN = 20
+MEETING_INTAKE_HEALTH = os.path.join(
+    BASE, "data", ".meeting-intake-health.json")
+# The intake timer runs every 30 minutes, so two missed runs is the signal.
+MEETING_INTAKE_MAX_AGE_MIN = 75
 
 
 def check_services():
@@ -118,6 +122,7 @@ def check_databases():
                         "shopify_build_override",
                         "shopify_conflict_fingerprint",
                         "shopify_collected_paise",
+                        "shopify_options",
                         "shopify_cancelled_at",
                         "outbound_tracking_started_at",
                         "outbound_costs_finalized_at",
@@ -367,6 +372,43 @@ def check_network21_sheet():
     return {"orders:network21-sheet": (ok, detail)}
 
 
+def check_meeting_intake():
+    """A meeting reader that stops reading must not fail silently.
+
+    This is the check that makes "stay connected" real. The Google refresh
+    token renews itself, but a revoked grant, a disabled API or a scope the
+    owner never approved all end the same way: the intake returns zero and the
+    board looks like a quiet week. Age is checked as well as the ok flag,
+    because a run that never happens writes nothing at all.
+    """
+    try:
+        with open(MEETING_INTAKE_HEALTH) as source:
+            state = json.load(source)
+    except FileNotFoundError:
+        return {"meetings:intake": (
+            False, "meeting intake has not completed a run yet")}
+    except Exception as exc:
+        return {"meetings:intake": (
+            False, f"meeting intake health is unreadable: {exc}")}
+    try:
+        updated = calendar.timegm(time.strptime(
+            str(state.get("updated_at") or ""), "%Y-%m-%d %H:%M:%S"))
+        age_min = max(0.0, (time.time() - updated) / 60.0)
+    except (TypeError, ValueError, OverflowError):
+        age_min = float("inf")
+    errors = state.get("source_errors") or []
+    stale = age_min > MEETING_INTAKE_MAX_AGE_MIN
+    ok = state.get("ok") is True and not stale
+    if errors:
+        detail = f"meeting intake cannot read: {'; '.join(errors)[:220]}"
+    elif stale:
+        detail = f"meeting intake has not run for {age_min:.0f} minutes"
+    else:
+        account = state.get("account") or "unknown account"
+        detail = f"meeting intake read {account} {age_min:.0f} minutes ago"
+    return {"meetings:intake": (ok, detail)}
+
+
 def check_shopify_scopes():
     """Alert when the live token exceeds the code's reviewed scope contract."""
     values = {}
@@ -423,7 +465,7 @@ def collect_results():
     results = {}
     for fn in (check_services, check_timers, check_probes, check_databases, check_disk,
                check_backup, check_sheet_mirror, check_network21_sheet,
-               check_shopify_scopes):
+               check_meeting_intake, check_shopify_scopes):
         try:
             results.update(fn())
         except Exception as e:

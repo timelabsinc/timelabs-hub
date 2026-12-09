@@ -6,6 +6,7 @@ still being built (shown as In progress). Add a tool = add a row to TOOLS.
 Served by the existing auth-gated /ops location — no nginx change.
 """
 import html
+import json
 import os
 import shutil
 import sqlite3
@@ -35,11 +36,24 @@ IC = {
     "post": '<path d="M4 4h16v16H4z"/><path d="M8 9h8M8 13h8M8 17h4"/><path d="M15 3l3 3"/>',
     "orders": '<path d="M6 2h9l5 5v15H6z"/><path d="M14 2v6h6"/><path d="M9 13h6M9 17h4"/>',
     "supplier": '<path d="M21 8l-9-5-9 5v8l9 5 9-5z"/><path d="M3 8l9 5 9-5M12 13v8"/>',
+    "renders": '<rect x="3" y="4" width="18" height="14" rx="2"/><path d="m3 14 4.5-4 3.5 3 4-5 6 6"/><circle cx="8.5" cy="8.5" r="1.2"/>',
+    "studio": '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="1"/><path d="M12 12V7.5M12 12l3.2 2.4"/>',
     "reddit": '<circle cx="12" cy="13" r="7"/><circle cx="8.5" cy="13" r="1"/><circle cx="15.5" cy="13" r="1"/><path d="M8.5 16.5c1 .8 2.2 1.2 3.5 1.2s2.5-.4 3.5-1.2"/><path d="M12 6V3M12 3l2.2 1"/>',
     "instagram": '<rect x="4" y="4" width="16" height="16" rx="5"/><circle cx="12" cy="12" r="3.5"/><circle cx="17.2" cy="6.8" r="1"/>',
     "board": '<rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="8" rx="2"/>'
              '<rect x="3" y="13" width="8" height="8" rx="2"/><rect x="13" y="13" width="8" height="8" rx="2"/>',
+    "insights": '<path d="M4 20h16"/><path d="M7 16v-5M12 16V6M17 16v-8"/>',
+    "dashboard": '<rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/>'
+                 '<rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/>',
+    "visits": '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
+    "colourways": '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><path d="M12 7v5l3 2"/>',
+    "meetings": '<path d="M4 5h16v14H4z"/><path d="M4 9h16"/><path d="M8 3v4M16 3v4"/>'
+                '<path d="M8 13h5"/><path d="M8 16h8"/>',
 }
+
+# Tiles that open in their own tab. The dashboard is a separate app that stays
+# open all day (Schezan, 6 Oct 2026), so opening it must not replace Labs OS.
+NEW_TAB = {"/ops/dashboard/"}
 
 # (key, name, description, href-or-None, status)  status: "live" | "soon" | "admin"
 TOOLS = [
@@ -49,6 +63,9 @@ TOOLS = [
         ("ledger", "Ledger", "Costs &amp; margins from your supplier invoices.", "/ops/ledger.html", "live"),
         ("chat", "Command", "Run the business with Hermes — conversations, context and controlled actions.", "/ops/command.html", "live"),
         ("orders", "Order form", "Log an order in seconds — with a photo; syncs to Orders &amp; Customers.", "/ops/order-form.html", "live"),
+        ("orders", "China orders", "Build a clear order for the China supplier, send it to her page, and read back her prices.", "/ops/china.html", "live"),
+        # Left the bottom bar on 3 Dec 2026; this tile is now the way in.
+        ("dashboard", "Dashboard", "Instagram customers, chats and enquiries, with the Business Assistant. Opens in its own tab.", "/ops/dashboard/", "live"),
     ]),
     ("Content &amp; growth", [
         ("blog", "Blog builder", "Your 27 queued topics → the content plan.", "/ops/blog.html", "live"),
@@ -57,8 +74,12 @@ TOOLS = [
         ("reddit", "Reddit listener", "Surfaces watch-hobbyist threads worth a genuine reply — read-only, nothing auto-posts.", "/ops/reddit.html", "live"),
         ("instagram", "Instagram audit", "Read-only account performance, content winners and public competitor signals.", "/ops/instagram-audit.html", "live"),
         ("board", "Board", "Save a design or creative reference you like, tag it, and keep it somewhere you can find it again.", "/ops/board.html", "live"),
+        ("studio", "Studio", "Build a watch from the parts library and export the render — free, nothing generated.", "/ops/studio.html", "live"),
+        ("renders", "Renders", "Describe a watch and generate it. Projects remember the brief and everything already tried.", "/ops/renders.html", "live"),
+        ("meetings", "Meetings", "Reads every recorded call, ranks what was asked for, and flags anything already built or never recorded.", "/ops/meetings.html", "live"),
     ]),
     ("Shopify", [
+        ("colourways", "Colourways", "Put a new dial on a watch we sell, check the picture, then list it on the store.", "/ops/colourways.html", "live"),
         ("theme", "Theme editor", "Describe a look — Claude restyles your storefront, you approve it.", "/ops/theme-editor.html", "live"),
         ("price", "Quick product updater", "Change prices &amp; status fast, in bulk.", "/ops/product-updater.html", "live"),
         ("product", "Product builder", "Spin up a new product from parts, photos &amp; a spec.", "/ops/product-builder.html", "live"),
@@ -68,6 +89,8 @@ TOOLS = [
         ("files", "System files", "Browse the Hermes server files — read-only, hidden-file toggle.", "/ops/files.html", "admin"),
         ("map", "System map", "How the whole OS fits together — services, health, roadmap.", "/ops/architecture.html", "admin"),
         ("supplier", "Builds", "Production queue for specs, references, stages and supplier batches. No customer details or selling price.", "/ops/supplier.html", "admin"),
+        ("insights", "Website insights", "Totals from every website visit: where people drop off, which watches sell, and what to fix first.", "/ops/insights.html", "admin"),
+        ("visits", "Website visits", "Follow one website visit from start to finish, or find a test visit by its code.", "/ops/visits.html", "admin"),
     ]),
 ]
 
@@ -94,7 +117,7 @@ def _db_ok(path):
 def _availability(key, declared):
     if declared == "admin":
         return "admin"
-    if key in {"theme", "price", "product", "content", "post"}:
+    if key in {"theme", "price", "product", "content", "post", "colourways"}:
         try:
             import shopify_api
             return "live" if shopify_api.configured() else "setup"
@@ -113,9 +136,45 @@ def _availability(key, declared):
                 else "degraded")
     if key == "reddit":
         return "live" if _service_active("ops-agent-chat") else "degraded"
+    if key == "renders":
+        if not _service_active("ops-agent-chat"):
+            return "degraded"
+        try:
+            import render_engines
+            return ("live" if any(v.get("ready")
+                                  for v in render_engines.available().values())
+                    else "setup")
+        except Exception:
+            return "degraded"
+    if key == "studio":
+        if not _service_active("ops-agent-chat"):
+            return "degraded"
+        try:
+            import studio_lib
+            conn = studio_lib.db()
+            try:
+                n = conn.execute(
+                    "SELECT COUNT(*) FROM studio_parts WHERE status='live'").fetchone()[0]
+            finally:
+                conn.close()
+            return "live" if n else "setup"
+        except Exception:
+            return "degraded"
     if key == "board":
         return ("live" if _service_active("ops-agent-chat")
                 and _db_ok("/root/ops-dashboard/data/hermes.db") else "degraded")
+    if key == "meetings":
+        # Degraded rather than live when a source is unreadable: an empty board
+        # because nothing was said and an empty board because the reader is
+        # broken look identical from here, and only one of them is fine.
+        if not (_service_active("ops-agent-chat")
+                and _db_ok("/root/ops-dashboard/data/hermes.db")):
+            return "degraded"
+        try:
+            with open("/root/ops-dashboard/data/.meeting-intake-health.json") as fh:
+                return "live" if json.load(fh).get("ok") else "degraded"
+        except (OSError, json.JSONDecodeError):
+            return "degraded"
     return declared
 
 
@@ -139,8 +198,9 @@ def build():
                      f'<div class="t-nm">{name}</div><div class="t-d">{desc}</div>')
             if href:
                 cls = "tcard admin-only" if status == "admin" else "tcard"
+                tab = ' target="_blank" rel="noopener"' if href in NEW_TAB else ""
                 cards += (
-                    f'<a class="{cls}" data-tool="{permission}" href="{href}">{inner}</a>')
+                    f'<a class="{cls}" data-tool="{permission}" href="{href}"{tab}>{inner}</a>')
             else:
                 cards += f'<div class="tcard soon" data-tool="{permission}">{inner}</div>'
         groups += f'<section><h2>{section}</h2><div class="tgrid">{cards}</div></section>'
@@ -208,7 +268,7 @@ def build():
     if(empty) empty.hidden=any;
   }});
   q.addEventListener('keydown', function(e){{
-    if(e.key==='Enter'){{ var first=cards.filter(function(c){{return !c.hidden&&c.style.display!=='none'&&c.tagName==='A';}})[0]; if(first) location.href=first.getAttribute('href'); }}
+    if(e.key==='Enter'){{ var first=cards.filter(function(c){{return !c.hidden&&c.style.display!=='none'&&c.tagName==='A';}})[0]; if(first) first.click(); }}
   }});
 }})();
 {WHOAMI_JS}</script>

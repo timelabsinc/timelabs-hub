@@ -28,11 +28,15 @@ import subprocess
 import tempfile
 import threading
 import time
+import traceback
 import urllib.parse
 import urllib.error
 import urllib.request
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import board_lib
+import studio_lib
+import render_engines
+import engine_keys
 from markdown_render import md_to_html
 from order_metrics import (
     ALLOCATED_ITEM_REVENUE_SQL,
@@ -51,6 +55,13 @@ DB = "/root/ops-dashboard/data/hermes.db"
 # The Ledger's own database — acknowledged supplier bills are written through
 # to it as invoices, so build spend lands where cost/margin already lives.
 SUPPLIERS_DB = "/root/ops-dashboard/data/suppliers.db"
+# The orders and customers tabs search what they loaded, client-side, so these
+# caps are the real search horizon — not just how much of the table you can
+# scroll. Keep them well clear of the actual row counts (68 orders / 53
+# customers on 2026-09-21); when a cap does bite, /orders/list reports it and
+# the tab says "latest N only" rather than quietly losing the older orders.
+ORDERS_LIST_LIMIT = 2000
+CUSTOMERS_LIST_LIMIT = 2000
 UPLOAD_DIR = "/root/ops-dashboard/data/uploads"
 # Where an order's reference photos actually live. Under /root deliberately:
 # nginx can't reach it, so the only way to a photo is through a role-checked
@@ -111,6 +122,13 @@ REDDIT_REPLY_WORKER_TIMEOUT = 2900
 # own single slot for the same reason the Reddit pipeline has one: a
 # double-click or a script must not fan out browser sessions on this VPS.
 REFERENCE_JOB_SLOT = threading.BoundedSemaphore(1)
+# Studio composites are CPU-bound Pillow work in a subprocess. One at a time
+# for the same reason the reference worker is capped: this box is one VPS.
+STUDIO_JOB_SLOT = threading.BoundedSemaphore(1)
+# Meeting extraction drives Hermes over every unread meeting, so a second
+# concurrent run would double-spend and race on the same rows. One at a time.
+_MEETING_SYNC_LOCK = threading.Lock()
+_MEETING_SYNC_BUSY = False
 REFERENCE_FETCH_TIMEOUT = 900
 # A reference is one post, not an album dump.
 REFERENCE_MAX_FETCHED_IMAGES = 4
@@ -134,7 +152,7 @@ CONTEXT_TURNS = 16  # messages (8 exchanges)
 # screen). Admin-only endpoints below mutate it; oauth2-proxy hot-reloads on
 # change. ADMIN_EMAILS mirrors hub_shell.ADMIN_EMAILS — keep in sync.
 ALLOWLIST_PATH = "/etc/oauth2-proxy/allowlist.txt"
-ADMIN_EMAILS = ("timelabs.inc@gmail.com", "schezan.m@gmail.com")
+ADMIN_EMAILS = ("timelabs.inc@gmail.com", "schezan.m@gmail.com", "chatconvert12@gmail.com")
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 
 # --- Shopify OAuth (turn app key+secret into an Admin token via one approval) ---
@@ -728,6 +746,23 @@ with UPLOAD_LOCK:
     _cleanup_uploads_locked()
 
 
+CHAT_SALES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "chat_sales.json")
+
+
+def _chat_sale_tags():
+    """Orders matched to an Instagram chat, from chat_sales.py's file.
+
+    The matching lives outside Labs OS (it reads the automation database), so
+    this only reads a small JSON file the job swaps in whole. A missing or
+    unreadable file means no tags, never a failed order list."""
+    try:
+        with open(CHAT_SALES_FILE, encoding="utf-8") as fh:
+            tags = json.load(fh).get("orders") or {}
+        return tags if isinstance(tags, dict) else {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
 def _order_photo_revision(names):
     """A non-secret cache key that changes whenever an order's photo list does.
 
@@ -848,6 +883,11 @@ def _ensure_orders_schema():
             # operational stage for follow-up, but is no longer a sale.
             # NULL on historical rows is intentionally not backfilled.
             "shopify_cancelled_at": "TEXT",
+            # What the customer picked at checkout (size, bracelet, logo) as
+            # one display line. Written only by the Shopify sync, from the
+            # order's own line items; staff build notes stay in the spec
+            # fields and `notes`.
+            "shopify_options": "TEXT",
             # The number a person sees — "#61". Kept apart from the DB id
             # (which photos, the sheet join and Shopify links all key off, so
             # it can't be renumbered) precisely so the visible number CAN be a
@@ -994,6 +1034,8 @@ def _ensure_order_events_schema():
             actor TEXT, kind TEXT NOT NULL, detail TEXT)""")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_order_events_order "
                      "ON order_events(order_id, id)")
+        import order_link_lib
+        order_link_lib.ensure_schema(conn)
         conn.commit()
         conn.close()
     except Exception as e:
@@ -2334,11 +2376,27 @@ def _drop_safe_path(rel, name):
     return path
 
 
-def ai_product_prompt(saved, hint=""):
-    """Vision prompt: turn product photos into a Shopify listing (JSON)."""
+def ai_product_prompt(saved, hint="", attached=False):
+    """Vision prompt: turn product photos into a Shopify listing (JSON).
+
+    `attached` is the only form used for photos now: the images travel with
+    the request (photo_reader), so the model is told to look at them, not to
+    go and open a path. The path form survives for a hint-only draft, where
+    `saved` is empty and there is nothing to see."""
     lines = ["You are writing a Shopify product listing for Timelabs Co, an India-based brand "
              "selling Seiko watch-mod parts and complete builds (cases, dials, movements, hands, "
              "bezels, straps, crystals)."]
+    if attached:
+        count = len(saved)
+        lines.append(
+            f"{'The product photo is' if count == 1 else f'The {count} product photos are'} "
+            "attached to this message. Look only at the attached photo"
+            f"{'' if count == 1 else 's'}: identify the part type, materials, colour, finish, "
+            "movement/case if visible, and any printed branding or specs. Do not run commands "
+            "or read files. Describe only what is visible; leave out any spec you cannot see. "
+            'If no photo reached you, or it does not show a watch or a watch part, reply with '
+            'exactly {"error": "cannot see a watch part"} and nothing else.')
+        saved = []
     for i, (path, _) in enumerate(saved, 1):
         lines.append(f"Product photo {i} is saved at {path} — analyze it with your vision tool: "
                      "identify the part type, materials, colour, finish, movement/case if visible, "
@@ -2656,6 +2714,73 @@ def board_context():
     return text
 
 
+MEETING_CONTEXT_TTL = 120
+MEETING_CONTEXT_CACHE = {"at": 0.0, "text": ""}
+
+
+def meeting_context():
+    """The top open items from meetings, for Command.
+
+    Same argument as board_context: a priority list nobody sees while they are
+    working is decoration. This puts the loudest few in front of whoever is
+    writing, so "what should I be doing" is answerable without opening another
+    page. Titles only — no evidence quotes, no meeting bodies, and it stays
+    small enough to sit in every prompt.
+    """
+    now = time.time()
+    if now - MEETING_CONTEXT_CACHE["at"] < MEETING_CONTEXT_TTL:
+        return MEETING_CONTEXT_CACHE["text"]
+    text = ""
+    try:
+        conn = db()
+        rows = conn.execute(
+            "SELECT title, band, category, owner, repeat_count FROM meeting_items"
+            " WHERE status IN ('open','in_progress')"
+            " ORDER BY score DESC LIMIT 12").fetchall()
+        gaps = conn.execute(
+            "SELECT COUNT(*) FROM meeting_coverage WHERE status='missing'"
+        ).fetchone()[0]
+        if rows:
+            import meeting_lib
+            bullets = []
+            for r in rows:
+                who = (meeting_lib.person_label(r["owner"]) if r["owner"]
+                       else "unassigned")
+                rep = (f", raised {r['repeat_count']}x"
+                       if (r["repeat_count"] or 1) > 1 else "")
+                bullets.append(f"- [{r['band']}] {r['title']} ({who}{rep})")
+            text = ("Open items from recorded meetings, highest priority first "
+                    "(full board at /ops/meetings.html):\n" + "\n".join(bullets))
+            if gaps:
+                text += (f"\n{gaps} calendar meeting(s) produced no notes at "
+                         "all — flagged on the meetings page.")
+        # What was actually said, not just what is owed. Without this the
+        # assistant can list the tasks but cannot answer "what did we decide
+        # about margins", which is most of what anyone asks a meeting record.
+        recent = conn.execute(
+            "SELECT started_at, title, summary FROM meetings"
+            " WHERE extract_status='ok' AND summary IS NOT NULL AND summary != ''"
+            " ORDER BY started_at DESC LIMIT 4").fetchall()
+        decisions = conn.execute(
+            "SELECT i.title, m.started_at FROM meeting_items i"
+            " JOIN meetings m ON m.id = i.meeting_id"
+            " WHERE i.category='decision' ORDER BY m.started_at DESC LIMIT 8"
+        ).fetchall()
+        conn.close()
+        if recent:
+            lines = [f"- {(r['started_at'] or '')[:10]}: {r['summary']}"
+                     for r in recent]
+            text += "\n\nRecent meetings:\n" + "\n".join(lines)
+        if decisions:
+            lines = [f"- {(d['started_at'] or '')[:10]}: {d['title']}"
+                     for d in decisions]
+            text += "\n\nDecisions on record:\n" + "\n".join(lines)
+    except Exception:
+        text = ""
+    MEETING_CONTEXT_CACHE.update({"at": now, "text": text})
+    return text
+
+
 def build_prompt(session_id, message, images=None, admin=True, content_channel=None,
                  include_board=True):
     """images: list of (path, name, ocr_text) — supports multi-photo messages."""
@@ -2664,6 +2789,12 @@ def build_prompt(session_id, message, images=None, admin=True, content_channel=N
         board = board_context()
         if board:
             lines.append(board)
+    # Admin only: the board carries commercial priorities and owner names, which
+    # the non-admin Command preamble deliberately keeps out of a Creator session.
+    if admin:
+        meetings_ctx = meeting_context()
+        if meetings_ctx:
+            lines.append(meetings_ctx)
     lines.append(
         "When this request creates or rewrites public/customer-facing content, "
         "apply this mandatory standard before drafting:\n"
@@ -2970,6 +3101,58 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/rb" or path.startswith("/rb/"):
             self._handle_shared_reference(path)
             return
+        # Same trade as /rb/ above: the token is the whole authorization, so
+        # this must stay self-contained and never reach a handler that assumes
+        # a signed-in identity.
+        if path == "/mt" or path.startswith("/mt/"):
+            self._handle_shared_meetings(path)
+            return
+        # Prefilled customer order links (/o/<token>). Public like /rb/ and
+        # /mt/: the token is the authorization, single use, seven day expiry.
+        # "/o/..." cannot collide with "/orders/..." — the prefix match needs
+        # the slash after the o.
+        if path == "/o" or path.startswith("/o/"):
+            self._handle_order_link_page(path)
+            return
+        # The China supplier's own page (/cn/<token>). Public like the three
+        # above: the token is the authorization and nothing behind it reads
+        # an identity. "/cn/..." cannot collide with "/china/...", the staff
+        # API further down, because the match needs the slash after "cn".
+        if path == "/cn" or path.startswith("/cn/"):
+            self._handle_china_public_get(path, query)
+            return
+        # Any-role gate for the API surface. Deliberately weaker than
+        # /access/gate: it asks only "does this address have a role at all",
+        # because per-tool authorization already lives in each handler's
+        # _has_tool/_supplier_ok check and a per-tool gate here would lock the
+        # supplier out of its own endpoints (can_open_path maps every agent/
+        # path to the "chat" tool, which the supplier role does not hold).
+        # Its job is narrower: stop an arbitrary Google account that oauth2
+        # let through from reaching the API layer at all, so a handler that
+        # ships without its guard is not immediately a breach.
+        if path == "/access/any-role":
+            uri = self.headers.get("X-Original-URI") or ""
+            email = self._oauth_email(uri)
+            if not email:
+                self.send_response(401)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            import access_store
+            if not access_store.get_role(email):
+                self.send_response(403)
+                self.send_header("X-Labs-Home", access_store.home_for(email))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(204)
+            self.send_header("X-Labs-Email", email)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if path == "/access/gate":
             uri = self.headers.get("X-Original-URI") or ""
             email = self._oauth_email(uri)
@@ -3020,6 +3203,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/shopify/product/detail":
             self._handle_shopify_detail(query)
             return
+        if path == "/orders/link/list":
+            self._handle_order_link_list()
+            return
         if path == "/orders/list":
             self._handle_orders_list()
             return
@@ -3029,8 +3215,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/orders/products":
             self._handle_orders_products()
             return
+        if path == "/china" or path.startswith("/china/"):
+            self._handle_china_get(path, query)
+            return
+        if path == "/colourways" or path.startswith("/colourways/"):
+            self._handle_colourways_get(path, query)
+            return
         if path == "/outbound/parcels":
             self._handle_outbound_parcels(query)
+            return
+        if path == "/meetings/board":
+            self._handle_meetings_board()
+            return
+        if path == "/meetings/share":
+            self._handle_meetings_share()
             return
         if re.fullmatch(r"/outbound/label/[1-9]\d*", path):
             self._handle_outbound_label_download(path)
@@ -3195,6 +3393,33 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if path == "/boards/list":
             self._handle_boards_list()
+            return
+        if path == "/renders/project" or path == "/renders/projects":
+            self._handle_renders_projects(query)
+            return
+        if path == "/renders/engines":
+            self._handle_renders_engines()
+            return
+        if path == "/renders/rules":
+            self._handle_renders_rules(query)
+            return
+        if path == "/renders/media":
+            self._handle_renders_media(query)
+            return
+        if path == "/renders/batch":
+            self._handle_renders_batch_status(query)
+            return
+        if path.startswith("/renders/media/"):
+            self._handle_renders_media_file(path[len("/renders/media/"):])
+            return
+        if path.startswith("/renders/image/"):
+            self._handle_renders_image(path[len("/renders/image/"):], query)
+            return
+        if path == "/studio/library":
+            self._handle_studio_library()
+            return
+        if path.startswith("/studio/render/"):
+            self._handle_studio_render_file(path[len("/studio/render/"):], query)
             return
         self._json(404, {"error": "not found"})
 
@@ -4077,28 +4302,57 @@ class Handler(http.server.BaseHTTPRequestHandler):
         saved = _download_images(images)
         if images and not saved:
             self._json(502, {"error": "couldn't read those photos — try different images"}); return
-        if not LOCK.acquire(blocking=False):
-            self._json(409, {"error": "The agent is busy — try again in a moment."}); return
         draft = None
-        try:
-            prompt = ai_product_prompt(saved, hint)
-            for model, provider in (("claude-sonnet-4-6", "anthropic"), (None, None)):
-                try:
-                    reply = run_hermes(prompt, model, provider)
-                except Exception:
-                    continue
-                draft = _extract_json_obj(reply)
-                if isinstance(draft, dict):
-                    break
-        finally:
-            LOCK.release()
-            for path, _ in saved:
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
-        if not isinstance(draft, dict):
-            self._json(502, {"error": "AI couldn't draft this one — try again, or add a hint."}); return
+        if saved:
+            # A draft from photos only ever comes from a model that has the
+            # photos attached. This used to hand Hermes a file path and fall
+            # back to whatever model answered; on 2026-11-22 the Claude route
+            # was being refused and the fallback had no image tool at all, so
+            # a listing could be written for a part nobody had looked at.
+            # There is deliberately no fallback here: unread photos are an
+            # error the person sees, never a guess.
+            import photo_reader
+            try:
+                reply = photo_reader.ask(
+                    [path for path, _ in saved],
+                    ai_product_prompt(saved, hint, attached=True),
+                    timeout=180, effort="medium")
+            finally:
+                for path, _ in saved:
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+            draft = _extract_json_obj(reply) if reply else None
+            if (not isinstance(draft, dict) or draft.get("error")
+                    or not str(draft.get("title", "")).strip()):
+                seen = isinstance(draft, dict) and draft.get("error")
+                self._json(502, {"error": (
+                    "The photo doesn't look like a watch or a watch part, so nothing "
+                    "was drafted. Try another photo, or draft from a typed idea."
+                    if seen else
+                    "The photos could not be read just now, so nothing was drafted. "
+                    "Try again in a minute, or remove the photos and draft from a "
+                    "typed idea instead.")})
+                return
+        else:
+            # Nothing to look at: a typed idea is drafted as text, as before.
+            if not LOCK.acquire(blocking=False):
+                self._json(409, {"error": "The agent is busy — try again in a moment."}); return
+            try:
+                prompt = ai_product_prompt(saved, hint)
+                for model, provider in (("claude-sonnet-4-6", "anthropic"), (None, None)):
+                    try:
+                        reply = run_hermes(prompt, model, provider)
+                    except Exception:
+                        continue
+                    draft = _extract_json_obj(reply)
+                    if isinstance(draft, dict):
+                        break
+            finally:
+                LOCK.release()
+            if not isinstance(draft, dict):
+                self._json(502, {"error": "AI couldn't draft this one — try again, or add a hint."}); return
         tags = draft.get("tags")
         if isinstance(tags, list):
             tags = [str(t).strip() for t in tags if str(t).strip()][:20]
@@ -4161,6 +4415,661 @@ class Handler(http.server.BaseHTTPRequestHandler):
         an identity — pair with _has_tool() wherever the endpoint returns
         anything a restricted role (intake, supplier) shouldn't see."""
         return (self.headers.get("X-User-Email") or "").strip().lower()
+
+    # --- Labs Studio ------------------------------------------------------
+
+    STUDIO_MAX_LOGO = 4 * 1024 * 1024
+    STUDIO_LOGO_TYPES = {"image/png": ".png", "image/webp": ".webp",
+                         "image/svg+xml": ".svg"}
+
+    @staticmethod
+    def _studio_discard(path):
+        """Remove a one-shot dial mark. Never raises: the render already ran."""
+        if not path:
+            return
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+    def _studio_logo_file(self, data_uri):
+        """Write an uploaded dial mark to a temp file. Returns (path, name).
+
+        The mark arrives as a data: URI from the page rather than through the
+        shared upload flow, because it is used once for one render and never
+        becomes a library part. It is deleted as soon as the render is done.
+        """
+        if not data_uri:
+            return None, None
+        m = re.match(r"^data:([\w/+.-]+);base64,(.+)$", str(data_uri), re.S)
+        if not m:
+            raise ValueError("the dial mark must be a PNG, WebP or SVG")
+        mime, b64 = m.group(1).lower(), m.group(2)
+        ext = self.STUDIO_LOGO_TYPES.get(mime)
+        if not ext:
+            raise ValueError("the dial mark must be a PNG, WebP or SVG")
+        try:
+            raw = base64.b64decode(b64, validate=True)
+        except Exception:
+            raise ValueError("that dial mark could not be read")
+        if not raw or len(raw) > self.STUDIO_MAX_LOGO:
+            raise ValueError("that dial mark is empty or over 4 MB")
+        fd, path = tempfile.mkstemp(prefix="studio-mark-", suffix=ext)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+        return path, "mark" + ext
+
+    def _handle_studio_render(self):
+        if not self._has_tool("studio"):
+            self._json(403, {"error": "no access to Studio"}); return
+        length = int(self.headers.get("Content-Length", 0))
+        # A data: URI for the mark is the only large field; 8 MB covers a
+        # 4 MB file once base64 has inflated it by a third.
+        if length > 8 * 1024 * 1024:
+            self._json(413, {"error": "request too large"}); return
+        try:
+            p = json.loads(self.rfile.read(length).decode())
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            self._json(400, {"error": "bad request"}); return
+
+        spec = p.get("spec")
+        preset = str(p.get("preset") or "product")
+        if preset not in studio_lib.PRESETS:
+            self._json(400, {"error": f"unknown preset {preset}"}); return
+        keep = bool(p.get("keep"))
+        notes = str(p.get("notes") or "").strip()[:500] or None
+
+        logo_path = logo_name = None
+        try:
+            logo_path, logo_name = self._studio_logo_file(p.get("logo"))
+        except ValueError as exc:
+            self._json(400, {"error": str(exc)}); return
+
+        if not STUDIO_JOB_SLOT.acquire(blocking=False):
+            self._studio_discard(logo_path)
+            self._json(409, {"error": "another render is running — try again in a moment"})
+            return
+        try:
+            result = studio_lib.render(
+                spec, preset=preset, logo_path=logo_path, logo_name=logo_name,
+                created_by=self._order_user(), notes=notes)
+        except ValueError as exc:
+            self._json(400, {"error": str(exc)}); return
+        except Exception as exc:
+            traceback.print_exc()
+            self._json(500, {"error": f"render failed: {exc}"}); return
+        finally:
+            STUDIO_JOB_SLOT.release()
+            self._studio_discard(logo_path)
+
+        if not keep:
+            # An export is still recorded, so a file on someone's desktop can
+            # always be traced back to the exact build that produced it, but
+            # it is marked so the kept list stays the shortlist.
+            studio_lib.mark_unkept(result["id"])
+
+        self._json(200, {"id": result["id"], "kept": keep,
+                         "price_total": result["price_total"],
+                         "spec": result["spec"], "preset": preset,
+                         "url": f"/ops/agent/api/studio/render/{result['id']}"})
+
+    def _handle_studio_render_file(self, render_id, query):
+        if not self._has_tool("studio"):
+            self._json(403, {"error": "no access to Studio"}); return
+        params = dict(urllib.parse.parse_qsl(query, keep_blank_values=True))
+        try:
+            render_id = int(render_id)
+        except (TypeError, ValueError):
+            self._json(400, {"error": "bad request"}); return
+        row = studio_lib.render_row(render_id)
+        if not row:
+            self._json(404, {"error": "no such render"}); return
+        path = row["file_path"]
+        # The path comes from our own row, but re-anchor it anyway so a bad
+        # row can never serve a file from outside the render store.
+        if not os.path.realpath(path).startswith(studio_lib.RENDER_ROOT + os.sep):
+            self._json(404, {"error": "no such render"}); return
+        if not os.path.exists(path):
+            self._json(404, {"error": "that render is no longer on disk"}); return
+        if params.get("thumb"):
+            thumb = studio_lib.thumb_for(row)
+            if thumb:
+                path = thumb
+        try:
+            with open(path, "rb") as fh:
+                blob = fh.read()
+        except OSError:
+            self._json(404, {"error": "that render could not be read"}); return
+        self.send_response(200)
+        self.send_header("Content-Type", "image/png")
+        self.send_header("Content-Length", str(len(blob)))
+        self.send_header("Cache-Control", "private, max-age=86400")
+        self.send_header("Content-Disposition",
+                         f'inline; filename="{os.path.basename(path)}"')
+        self.end_headers()
+        self.wfile.write(blob)
+
+    def _handle_studio_library(self):
+        if not self._has_tool("studio"):
+            self._json(403, {"error": "no access to Studio"}); return
+        conn = studio_lib.db()
+        try:
+            out = []
+            for fam in studio_lib.families(conn):
+                fam = dict(fam)
+                fam["parts"] = studio_lib.parts(fam["key"], conn)
+                out.append(fam)
+            self._json(200, {"families": out, "presets": studio_lib.PRESETS})
+        finally:
+            conn.close()
+
+    # --- Labs Renders -----------------------------------------------------
+
+    RENDER_MAX_INPUT = 12 * 1024 * 1024
+
+    def _renders_body(self):
+        length = int(self.headers.get("Content-Length", 0))
+        if length > self.RENDER_MAX_INPUT:
+            self._json(413, {"error": "request too large"}); return None
+        try:
+            return json.loads(self.rfile.read(length).decode())
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            self._json(400, {"error": "bad request"}); return None
+
+    def _renders_local_image(self, url):
+        """Resolve one of our own image URLs to the file behind it.
+
+        Picking an earlier render as the starting point is the whole point of
+        the Media pane, and it must not round-trip the bytes through the
+        browser. Only our own two URL shapes resolve, and each result is
+        re-anchored to its store before it is used.
+        """
+        if not url:
+            return None
+        url = str(url).split("?")[0]
+        row = path = None
+        if url.startswith("/renders/image/"):
+            row = studio_lib.generation_row(url[len("/renders/image/"):])
+            path = (row or {}).get("file_path")
+            roots = (render_engines.OUT_ROOT, studio_lib.RENDER_ROOT)
+        elif url.startswith("/studio/render/"):
+            row = studio_lib.render_row(url[len("/studio/render/"):])
+            path = (row or {}).get("file_path")
+            roots = (studio_lib.RENDER_ROOT,)
+        elif url.startswith("/renders/media/"):
+            row = studio_lib.media_row(url[len("/renders/media/"):])
+            path = (row or {}).get("file_path")
+            roots = (studio_lib.RENDER_ROOT, render_engines.OUT_ROOT)
+        else:
+            raise ValueError("that image is not one of ours")
+        if not path:
+            raise ValueError("that image no longer exists")
+        real = os.path.realpath(path)
+        if not any(real.startswith(r + os.sep) for r in roots):
+            raise ValueError("that image is not one of ours")
+        if not os.path.exists(real):
+            raise ValueError("that image is no longer on disk")
+        return real
+
+    def _renders_input_file(self, data_uri):
+        """Write an attached control image to a temp file, or return None."""
+        if not data_uri:
+            return None
+        m = re.match(r"^data:image/(png|jpeg|jpg|webp);base64,(.+)$",
+                     str(data_uri), re.S)
+        if not m:
+            raise ValueError("the starting image must be a PNG, JPEG or WebP")
+        try:
+            raw = base64.b64decode(m.group(2), validate=True)
+        except Exception:
+            raise ValueError("that image could not be read")
+        if not raw or len(raw) > 8 * 1024 * 1024:
+            raise ValueError("that image is empty or over 8 MB")
+        ext = ".jpg" if m.group(1) in ("jpeg", "jpg") else "." + m.group(1)
+        fd, path = tempfile.mkstemp(prefix="render-input-", suffix=ext)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+        return path
+
+    def _handle_renders_projects(self, query):
+        if not self._has_tool("studio"):
+            self._json(403, {"error": "no access to Renders"}); return
+        params = dict(urllib.parse.parse_qsl(query, keep_blank_values=True))
+        conn = studio_lib.db()
+        try:
+            studio_lib.init_projects(conn)
+            studio_lib.init_generations(conn)
+            pid = params.get("id")
+            if not pid:
+                rows = studio_lib.projects(conn)
+                for r in rows:
+                    r["generations"] = conn.execute(
+                        "SELECT COUNT(*) FROM studio_generations WHERE project_id=?",
+                        (r["id"],)).fetchone()[0]
+                self._json(200, {"projects": rows}); return
+            try:
+                pid = int(pid)
+            except (TypeError, ValueError):
+                self._json(400, {"error": "bad request"}); return
+            row = conn.execute("SELECT * FROM studio_projects WHERE id=?",
+                               (pid,)).fetchone()
+            if not row:
+                self._json(404, {"error": "no such project"}); return
+            gens = conn.execute(
+                "SELECT id, asked, prompt, engine, model, seconds, status, error, "
+                "       verdict, verdict_note, file_path, created_at "
+                "FROM studio_generations WHERE project_id=? ORDER BY id DESC LIMIT 40",
+                (pid,)).fetchall()
+            self._json(200, {"project": dict(row),
+                             "generations": [dict(g) for g in gens],
+                             "context": studio_lib.project_context(pid, conn)})
+        finally:
+            conn.close()
+
+    def _handle_renders_project_new(self):
+        if not self._has_tool("studio"):
+            self._json(403, {"error": "no access to Renders"}); return
+        p = self._renders_body()
+        if p is None:
+            return
+        try:
+            pid = studio_lib.create_project(
+                p.get("name"), brief=p.get("brief"), family=p.get("family"),
+                created_by=self._order_user())
+        except ValueError as exc:
+            self._json(400, {"error": str(exc)}); return
+        self._json(200, {"id": pid})
+
+    def _handle_renders_project_save(self):
+        if not self._has_tool("studio"):
+            self._json(403, {"error": "no access to Renders"}); return
+        p = self._renders_body()
+        if p is None:
+            return
+        try:
+            pid = int(p.get("id") or 0)
+        except (TypeError, ValueError):
+            self._json(400, {"error": "bad request"}); return
+        conn = studio_lib.db()
+        try:
+            conn.execute(
+                "UPDATE studio_projects SET brief=?, updated_at=datetime('now') "
+                "WHERE id=?", (str(p.get("brief") or "").strip()[:4000] or None, pid))
+            conn.commit()
+        finally:
+            conn.close()
+        self._json(200, {"ok": True})
+
+    def _handle_renders_generate(self):
+        if not self._has_tool("studio"):
+            self._json(403, {"error": "no access to Renders"}); return
+        p = self._renders_body()
+        if p is None:
+            return
+        asked = str(p.get("asked") or "").strip()[:1200]
+        if not asked:
+            self._json(400, {"error": "say what you want first"}); return
+        project_id = p.get("project_id")
+        try:
+            project_id = int(project_id) if project_id else None
+        except (TypeError, ValueError):
+            project_id = None
+
+        control, control_tmp = None, None
+        try:
+            if p.get("control"):
+                control = control_tmp = self._renders_input_file(p.get("control"))
+            elif p.get("control_url"):
+                # An existing render: used in place, never copied or deleted.
+                control = self._renders_local_image(p.get("control_url"))
+        except ValueError as exc:
+            self._json(400, {"error": str(exc)}); return
+
+        # One generation at a time: the free Spaces queue per account anyway,
+        # and two in flight just means two failures.
+        if not STUDIO_JOB_SLOT.acquire(blocking=False):
+            self._studio_discard(control_tmp)
+            self._json(409, {"error": "a render is already running"}); return
+
+        inputs = []
+        if control:
+            inputs.append("starting image: " +
+                          str(p.get("control_label") or "attached image")[:80])
+        try:
+            context = studio_lib.project_context(project_id)
+            prompt, how = studio_lib.compose_prompt(asked, context, inputs)
+            try:
+                result = render_engines.generate(
+                    prompt, images=[control] if control else None,
+                    engine=str(p.get("engine") or "auto"))
+                error = None
+            except render_engines.EngineError as exc:
+                result, error = None, str(exc)[:400]
+            gen_id = studio_lib.record_generation(
+                project_id, asked, prompt, inputs=inputs, result=result,
+                error=error, created_by=self._order_user())
+        except Exception as exc:
+            traceback.print_exc()
+            self._json(500, {"error": f"generation failed: {exc}"}); return
+        finally:
+            STUDIO_JOB_SLOT.release()
+            # Only an uploaded temp file is removed; a stored render stays.
+            self._studio_discard(control_tmp)
+
+        self._json(200, {
+            "id": gen_id, "status": "failed" if error else "done",
+            "error": error, "prompt": prompt, "prompt_source": how,
+            "engine": (result or {}).get("engine"),
+            "model": (result or {}).get("model"),
+            "seconds": (result or {}).get("seconds")})
+
+    def _handle_renders_verdict(self):
+        if not self._has_tool("studio"):
+            self._json(403, {"error": "no access to Renders"}); return
+        p = self._renders_body()
+        if p is None:
+            return
+        try:
+            studio_lib.set_verdict(int(p.get("id") or 0), p.get("verdict"),
+                                   p.get("note"))
+        except (TypeError, ValueError) as exc:
+            self._json(400, {"error": str(exc)}); return
+        self._json(200, {"ok": True})
+
+    def _handle_renders_image(self, generation_id, query):
+        if not self._has_tool("studio"):
+            self._json(403, {"error": "no access to Renders"}); return
+        try:
+            generation_id = int(generation_id)
+        except (TypeError, ValueError):
+            self._json(400, {"error": "bad request"}); return
+        row = studio_lib.generation_row(generation_id)
+        if not row or not row.get("file_path"):
+            self._json(404, {"error": "no such image"}); return
+        path = row["file_path"]
+        # Same re-anchor as Studio: the row is ours, but never serve outside
+        # the render store even if a row is wrong.
+        real = os.path.realpath(path)
+        if not (real.startswith(render_engines.OUT_ROOT + os.sep)
+                or real.startswith(studio_lib.RENDER_ROOT + os.sep)):
+            self._json(404, {"error": "no such image"}); return
+        if not os.path.exists(real):
+            self._json(404, {"error": "that image is no longer on disk"}); return
+        try:
+            with open(real, "rb") as fh:
+                blob = fh.read()
+        except OSError:
+            self._json(404, {"error": "that image could not be read"}); return
+        self.send_response(200)
+        self.send_header("Content-Type", "image/png")
+        self.send_header("Content-Length", str(len(blob)))
+        self.send_header("Cache-Control", "private, max-age=86400")
+        self.end_headers()
+        self.wfile.write(blob)
+
+    def _handle_renders_batch_start(self):
+        """One case, many dials. Composite each, then generate from each."""
+        if not self._has_tool("studio"):
+            self._json(403, {"error": "no access to Renders"}); return
+        p = self._renders_body()
+        if p is None:
+            return
+        asked = str(p.get("asked") or "").strip()[:800]
+        if not asked:
+            self._json(400, {"error": "say what the batch should produce"}); return
+        matrix = p.get("matrix")
+        try:
+            project_id = int(p.get("project_id") or 0) or None
+        except (TypeError, ValueError):
+            project_id = None
+        if not project_id:
+            self._json(400, {"error": "pick a project first"}); return
+
+        try:
+            specs = studio_lib.expand_matrix(matrix)
+        except ValueError as exc:
+            self._json(400, {"error": str(exc)}); return
+        if not specs:
+            self._json(400, {"error": "that matrix produces nothing"}); return
+
+        try:
+            batch_id, total = studio_lib.create_batch(
+                project_id, matrix, preset=str(p.get("preset") or "product"),
+                label=p.get("label"), created_by=self._order_user())
+        except ValueError as exc:
+            self._json(400, {"error": str(exc)}); return
+
+        if not STUDIO_JOB_SLOT.acquire(blocking=False):
+            self._json(409, {"error": "a render is already running"}); return
+
+        actor = self._order_user()
+        engine = str(p.get("engine") or "auto")
+
+        def work():
+            conn = studio_lib.db()
+            try:
+                conn.execute("UPDATE studio_batches SET status='running' WHERE id=?",
+                             (batch_id,))
+                conn.commit()
+
+                def step(done, total_n, _info):
+                    conn.execute("UPDATE studio_batches SET done_count=? WHERE id=?",
+                                 (done, batch_id))
+                    conn.commit()
+
+                out = studio_lib.run_generation_batch(
+                    project_id, matrix, asked,
+                    preset=str(p.get("preset") or "product"), engine=engine,
+                    created_by=actor, on_step=step, conn=conn)
+                # "done" must mean something came out. A batch where every
+                # generation failed is a failed batch, even though each step
+                # was handled cleanly.
+                status = ("done" if out["generated"]
+                          else ("failed" if out["total"] else "done"))
+                conn.execute(
+                    "UPDATE studio_batches SET status=?, done_count=?, error=? "
+                    "WHERE id=?",
+                    (status, out["generated"],
+                     json.dumps([s.get("error") for s in out["steps"]
+                                 if s.get("error")])[:2000] or None, batch_id))
+                conn.commit()
+            except Exception as exc:
+                traceback.print_exc()
+                try:
+                    conn.execute(
+                        "UPDATE studio_batches SET status='failed', error=? WHERE id=?",
+                        (str(exc)[:400], batch_id))
+                    conn.commit()
+                except Exception:
+                    pass
+            finally:
+                conn.close()
+                STUDIO_JOB_SLOT.release()
+
+        threading.Thread(target=work, daemon=True).start()
+        self._json(200, {"batch_id": batch_id, "total": total})
+
+    def _handle_renders_batch_status(self, query):
+        if not self._has_tool("studio"):
+            self._json(403, {"error": "no access to Renders"}); return
+        params = dict(urllib.parse.parse_qsl(query, keep_blank_values=True))
+        try:
+            batch_id = int(params.get("id") or 0)
+        except (TypeError, ValueError):
+            self._json(400, {"error": "bad request"}); return
+        conn = studio_lib.db()
+        try:
+            studio_lib.init_projects(conn)
+            row = conn.execute("SELECT * FROM studio_batches WHERE id=?",
+                               (batch_id,)).fetchone()
+            if not row:
+                self._json(404, {"error": "no such batch"}); return
+            self._json(200, {"batch": dict(row)})
+        finally:
+            conn.close()
+
+    # --- Renders: engines, keys and the learning layer ---------------------
+
+    def _handle_renders_engines(self):
+        if not self._has_tool("studio"):
+            self._json(403, {"error": "no access to Renders"}); return
+        self._json(200, {"engines": render_engines.available(),
+                         "keys": engine_keys.status(),
+                         "vertex": render_engines.vertex_status(),
+                         "can_edit_keys": bool(self._admin_email())})
+
+    def _handle_renders_key_save(self):
+        # Keys are admin-only: they are written into the same .env that holds
+        # the Shopify and Google credentials.
+        if not self._admin_email():
+            self._json(403, {"error": "only an admin can set a key"}); return
+        p = self._renders_body()
+        if p is None:
+            return
+        provider = str(p.get("provider") or "").strip()
+        try:
+            if p.get("forget"):
+                engine_keys.forget(provider, actor=self._order_user())
+                note = "removed"
+            else:
+                note = engine_keys.save(provider, p.get("key"),
+                                        actor=self._order_user())
+        except ValueError as exc:
+            self._json(400, {"error": str(exc)}); return
+        except Exception as exc:
+            traceback.print_exc()
+            self._json(500, {"error": f"could not save that key: {exc}"}); return
+        self._json(200, {"ok": True, "note": note,
+                         "keys": engine_keys.status(),
+                         "engines": render_engines.available()})
+
+    def _handle_renders_rules(self, query):
+        if not self._has_tool("studio"):
+            self._json(403, {"error": "no access to Renders"}); return
+        params = dict(urllib.parse.parse_qsl(query, keep_blank_values=True))
+        try:
+            pid = int(params.get("project_id") or 0)
+        except (TypeError, ValueError):
+            self._json(400, {"error": "bad request"}); return
+        if not pid:
+            self._json(400, {"error": "pick a project first"}); return
+        self._json(200, {"rules": studio_lib.project_rules(
+            pid, include_off=bool(params.get("all")))})
+
+    def _handle_renders_rule_save(self):
+        if not self._has_tool("studio"):
+            self._json(403, {"error": "no access to Renders"}); return
+        p = self._renders_body()
+        if p is None:
+            return
+        try:
+            pid = int(p.get("project_id") or 0)
+        except (TypeError, ValueError):
+            self._json(400, {"error": "bad request"}); return
+        if not pid:
+            self._json(400, {"error": "pick a project first"}); return
+        try:
+            rule_id = studio_lib.set_rule(
+                pid, p.get("label"), p.get("body"),
+                kind=str(p.get("kind") or "rule"),
+                rule_id=p.get("id"), active=p.get("active"),
+                created_by=self._order_user())
+        except ValueError as exc:
+            self._json(400, {"error": str(exc)}); return
+        self._json(200, {"id": rule_id, "rules": studio_lib.project_rules(pid)})
+
+    def _handle_renders_learn(self):
+        """Distil this project's keeps and rejects into standing rules."""
+        if not self._has_tool("studio"):
+            self._json(403, {"error": "no access to Renders"}); return
+        p = self._renders_body()
+        if p is None:
+            return
+        try:
+            pid = int(p.get("project_id") or 0)
+        except (TypeError, ValueError):
+            self._json(400, {"error": "bad request"}); return
+        if not pid:
+            self._json(400, {"error": "pick a project first"}); return
+        if not STUDIO_JOB_SLOT.acquire(blocking=False):
+            self._json(409, {"error": "something else is running"}); return
+        try:
+            out = studio_lib.learn_from_verdicts(pid)
+        except Exception as exc:
+            traceback.print_exc()
+            self._json(500, {"error": f"learning failed: {exc}"}); return
+        finally:
+            STUDIO_JOB_SLOT.release()
+        out["rules"] = studio_lib.project_rules(pid)
+        self._json(200, out)
+
+    def _handle_renders_media_file(self, media_id):
+        if not self._has_tool("studio"):
+            self._json(403, {"error": "no access to Renders"}); return
+        row = studio_lib.media_row(media_id)
+        if not row or not row.get("file_path"):
+            self._json(404, {"error": "no such image"}); return
+        real = os.path.realpath(row["file_path"])
+        if not any(real.startswith(r + os.sep)
+                   for r in (studio_lib.RENDER_ROOT, render_engines.OUT_ROOT)):
+            self._json(404, {"error": "no such image"}); return
+        if not os.path.exists(real):
+            self._json(404, {"error": "that image is no longer on disk"}); return
+        try:
+            with open(real, "rb") as fh:
+                blob = fh.read()
+        except OSError:
+            self._json(404, {"error": "that image could not be read"}); return
+        self.send_response(200)
+        self.send_header("Content-Type", "image/png")
+        self.send_header("Content-Length", str(len(blob)))
+        self.send_header("Cache-Control", "private, max-age=86400")
+        self.end_headers()
+        self.wfile.write(blob)
+
+    def _handle_renders_media(self, query):
+        if not self._has_tool("studio"):
+            self._json(403, {"error": "no access to Renders"}); return
+        params = dict(urllib.parse.parse_qsl(query, keep_blank_values=True))
+        try:
+            pid = int(params.get("project_id") or 0)
+        except (TypeError, ValueError):
+            self._json(400, {"error": "bad request"}); return
+        if not pid:
+            self._json(400, {"error": "pick a project first"}); return
+        self._json(200, {"media": studio_lib.project_media(pid)})
+
+    def _handle_renders_vertex(self):
+        """Install, remove or re-point the Vertex service account. Admin only."""
+        if not self._admin_email():
+            self._json(403, {"error": "only an admin can connect Google Cloud"}); return
+        # A service-account key file is a few KB of JSON; nothing here is large.
+        length = int(self.headers.get("Content-Length", 0))
+        if length > 64 * 1024:
+            self._json(413, {"error": "that is far larger than a key file"}); return
+        try:
+            p = json.loads(self.rfile.read(length).decode())
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            self._json(400, {"error": "bad request"}); return
+
+        try:
+            if p.get("forget"):
+                render_engines.vertex_forget()
+                note = "removed"
+            elif p.get("region"):
+                render_engines.vertex_set_region(p.get("region"))
+                note = "region saved"
+            else:
+                out = render_engines.vertex_install(p.get("key"))
+                note = f"{out['note']} as {out['account']} on {out['project']}"
+        except render_engines.EngineError as exc:
+            self._json(400, {"error": str(exc)}); return
+        except Exception as exc:
+            traceback.print_exc()
+            self._json(500, {"error": f"could not save that: {exc}"}); return
+        self._json(200, {"ok": True, "note": note,
+                         "vertex": render_engines.vertex_status(),
+                         "engines": render_engines.available()})
 
     def _has_tool(self, tool_key):
         """Role-gate an API call directly, rather than trusting that nginx's
@@ -4353,7 +5262,155 @@ class Handler(http.server.BaseHTTPRequestHandler):
                       self._order_user(), app="board")
         self._json(200, {"ok": True, "revoked": revoked})
 
-    # ---- public, token-gated (reached via nginx /rb/ without login) --------
+    # ---- meetings -----------------------------------------------------------
+    # Every one of these gates itself with _has_tool. The nginx role map only
+    # covers page loads under /ops, never /ops/agent/api/, so an endpoint that
+    # does not check is reachable by any signed-in account regardless of role.
+
+    def _meetings_conn(self):
+        import meeting_intake
+        conn = db()
+        meeting_intake.ensure_schema(conn)
+        return conn
+
+    def _handle_meetings_board(self):
+        if not self._has_tool("meetings"):
+            self._json(403, {"error": "not allowed"})
+            return
+        import meetings as meetings_mod
+        conn = self._meetings_conn()
+        try:
+            data = meetings_mod.board_data(conn)
+            html_body = meetings_mod._meta_bar(data) + meetings_mod._sections(data)
+        finally:
+            conn.close()
+        self._json(200, {"html": html_body,
+                         "counts": data["health"].get("counts", {})})
+
+    def _handle_meetings_share(self):
+        if not self._has_tool("meetings"):
+            self._json(403, {"error": "not allowed"})
+            return
+        import meetings as meetings_mod
+        conn = self._meetings_conn()
+        try:
+            token = meetings_mod.share_token(conn)
+        finally:
+            conn.close()
+        self._json(200, {"token": token,
+                         "url": f"https://ops.timelabsco.in/mt/{token}"})
+
+    def _handle_meetings_sync(self):
+        """Kick a fetch+extract run. Bounded: one at a time, never concurrent,
+        because extraction drives Hermes and a second run would double-spend."""
+        if not self._has_tool("meetings"):
+            self._json(403, {"error": "not allowed"})
+            return
+        global _MEETING_SYNC_BUSY
+        with _MEETING_SYNC_LOCK:
+            if _MEETING_SYNC_BUSY:
+                self._json(409, {"error": "a sync is already running"})
+                return
+            _MEETING_SYNC_BUSY = True
+
+        def run():
+            global _MEETING_SYNC_BUSY
+            try:
+                # System python deliberately: meeting_intake imports only
+                # stdlib plus google_api (itself stdlib-only for exactly this
+                # reason), so it does not need the imaging venv.
+                subprocess.run(
+                    ["/usr/bin/python3", "/root/ops-dashboard/meeting_intake.py",
+                     "--sync"], capture_output=True, text=True, timeout=1800)
+            except Exception as e:
+                print(f"[meetings] sync failed: {e}", flush=True)
+            finally:
+                with _MEETING_SYNC_LOCK:
+                    _MEETING_SYNC_BUSY = False
+
+        threading.Thread(target=run, daemon=True).start()
+        self._json(202, {"ok": True, "started": True})
+
+    def _handle_meetings_item_status(self):
+        if not self._has_tool("meetings"):
+            self._json(403, {"error": "not allowed"})
+            return
+        length = int(self.headers.get("Content-Length", 0))
+        try:
+            payload = json.loads(self.rfile.read(min(length, 4096)).decode())
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+            self._json(400, {"error": "bad request"})
+            return
+        import meeting_lib
+        item_id = payload.get("id")
+        status = str(payload.get("status") or "")
+        if not isinstance(item_id, int) or status not in meeting_lib.ITEM_STATUSES:
+            self._json(400, {"error": "bad id or status"})
+            return
+        conn = self._meetings_conn()
+        try:
+            cur = conn.execute(
+                "UPDATE meeting_items SET status=?, updated_at=datetime('now')"
+                " WHERE id=?", (status, item_id))
+            conn.commit()
+            changed = cur.rowcount
+        finally:
+            conn.close()
+        if not changed:
+            self._json(404, {"error": "no such item"})
+            return
+        hub_event("meeting_item_status", f"item {item_id} -> {status}",
+                  self._order_user(), app="meetings")
+        self._json(200, {"ok": True})
+
+    # ---- public, token-gated (reached via nginx /rb/ and /mt/ without login) --
+
+    def _handle_shared_meetings(self, path):
+        """Read-only board for the dev and the outside build agent.
+
+        Serves HTML, JSON or Markdown off the same token. Carries no customer
+        identity and no raw meeting text — an action item is useful without
+        either, and this URL needs no login to read.
+        """
+        import meetings as meetings_mod
+        parts = [p for p in path.split("/") if p]        # ["mt", token]
+        raw = parts[1] if len(parts) > 1 else ""
+        fmt = "html"
+        for suffix, kind in ((".json", "json"), (".md", "md")):
+            if raw.endswith(suffix):
+                raw, fmt = raw[:-len(suffix)], kind
+                break
+        token = re.sub(r"[^A-Za-z0-9_-]", "", raw)[:64]
+        conn = self._meetings_conn()
+        try:
+            if not meetings_mod.token_valid(conn, token):
+                self._html(404, "<h1>This board is not available</h1>"
+                                "<p>The link may have been revoked.</p>")
+                return
+            data = meetings_mod.board_data(conn)
+        finally:
+            conn.close()
+        if fmt == "json":
+            self._json(200, meetings_mod.render_share_json(data))
+            return
+        if fmt == "md":
+            body = meetings_mod.render_share_markdown(data).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/markdown; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Robots-Tag", "noindex, nofollow")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        body = meetings_mod.render_share_html(data).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Robots-Tag", "noindex, nofollow")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def _shared_reference(self, token):
         """Resolve a live share token to its reference, or None."""
@@ -4480,6 +5537,241 @@ footer{{margin-top:34px;color:var(--muted);font-size:12.5px;
         self.send_header("Referrer-Policy", "no-referrer")
         self.end_headers()
         self.wfile.write(raw)
+
+    # ------------------------------------------------ customer order links
+    def _send_document(self, code, doc):
+        """A complete HTML document, sent as-is. _html wraps fragments in the
+        share-page chrome; the order-link pages carry their own."""
+        raw = doc.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _handle_order_link_page(self, path):
+        """Render the customer form for an open link, or the closed page.
+        Unknown and exhausted tokens are indistinguishable on purpose."""
+        import order_link_lib
+        parts = [p for p in path.split("/") if p]      # ["o", token]
+        token = parts[1] if len(parts) > 1 else ""
+        conn = db()
+        try:
+            row = order_link_lib.open_link(conn, token)
+        finally:
+            conn.close()
+        if not row:
+            self._send_document(404, order_link_lib.closed_page())
+            return
+        self._send_document(200, order_link_lib.form_page(dict(row)))
+
+    def _handle_order_link_submit(self, path):
+        """The public submit. Everything that was agreed in chat comes from
+        the link row; the customer's fields are only ever identity and
+        address. The open->used flip shares the transaction with the order
+        insert, so a double tap logs one order and shows the second tap the
+        closed page."""
+        import order_link_lib
+        parts = [p for p in path.split("/") if p]      # ["o", token, "submit"]
+        token = parts[1] if len(parts) > 2 else ""
+        length = int(self.headers.get("Content-Length", 0) or 0)
+        raw = self.rfile.read(min(length, 16384)).decode("utf-8", "replace")
+        fields = {k: v[0] for k, v in
+                  urllib.parse.parse_qs(raw, keep_blank_values=True).items()}
+        conn = db()
+        try:
+            link = order_link_lib.open_link(conn, token)
+            if not link:
+                self._send_document(404, order_link_lib.closed_page())
+                return
+            link = dict(link)
+            try:
+                clean = order_link_lib.validate_submission(fields)
+            except ValueError as e:
+                self._send_document(200, order_link_lib.form_page(
+                    link, values=fields, error=str(e)))
+                return
+            import india_places
+            import order_numbers
+            import order_taxonomy
+            city = clean["city"]
+            guessed_city, state = india_places.parse(
+                clean["address"], clean["pincode"])
+            if not city:
+                city = guessed_city or ""
+            attrs = order_taxonomy.extract(link["product"])
+            conn.execute("BEGIN IMMEDIATE")
+            if not order_link_lib.claim(conn, token):
+                conn.rollback()
+                self._send_document(404, order_link_lib.closed_page())
+                return
+            order_no = order_numbers.next_number(conn)
+            cur = conn.execute(
+                "INSERT INTO orders (customer_name, customer_phone, "
+                "customer_email, address, pincode, city, state, source, "
+                "product, price_inr, quantity, notes, status, has_image, "
+                "case_style, dial_colour, dial_style, case_colour, movement, "
+                "watch_size, is_stock, order_no, supplier_visible) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,0,?,0)",
+                (clean["name"], clean["phone"], clean["email"],
+                 clean["address"], clean["pincode"], city, state or "",
+                 link["source"], link["product"], link["price_inr"],
+                 link["quantity"], "", "pending",
+                 attrs.get("case_style"), attrs.get("dial_colour"),
+                 attrs.get("dial_style"), attrs.get("case_colour"),
+                 attrs.get("movement"), attrs.get("watch_size"), order_no))
+            oid = cur.lastrowid
+            conn.execute("UPDATE order_links SET order_id=? WHERE token=?",
+                         (oid, token))
+            order_event(conn, oid, "created",
+                        f"customer confirmed via order link "
+                        f"({link['source']})", "order-link")
+            conn.commit()
+            # Customer roll-up recomputes from orders, same as /orders/create.
+            try:
+                import customers as customers_mod
+                customers_mod.upsert_from_order(conn, {
+                    "customer_name": clean["name"],
+                    "customer_phone": clean["phone"],
+                    "customer_email": clean["email"],
+                    "address": clean["address"], "pincode": clean["pincode"],
+                    "city": city, "state": state or "",
+                    "source": link["source"]})
+            except Exception as e:
+                print(f"[order-link] customer roll-up: {e}", flush=True)
+        finally:
+            conn.close()
+        hub_event("order_created",
+                  f"Order #{order_no} self-logged by the customer via an "
+                  f"order link ({link['source']})", "order-link", "orders")
+        self._send_document(200, order_link_lib.success_page(
+            order_no, clean["name"]))
+
+    # ------------------------------------------------ China supplier orders
+    # Thin on purpose: the rules live in china_lib and the request handling
+    # in china_http. What stays here is the one thing only this class can
+    # answer, who is calling.
+    def _handle_china_get(self, path, query):
+        """Staff side of the China supplier tool."""
+        if not self._has_tool("orders"):
+            self._json(403, {"error": "not available for this account"})
+            return
+        import china_http
+        china_http.staff_get(self, path, query, db=db,
+                             admin=bool(self._admin_email()))
+
+    def _handle_china_post(self, path):
+        if not self._has_tool("orders"):
+            self._json(403, {"error": "not available for this account"})
+            return
+        import china_http
+        china_http.staff_post(
+            self, path, self.path.partition("?")[2], db=db,
+            actor=self._order_user(), admin=bool(self._admin_email()),
+            order_event=order_event, hub_event=hub_event)
+
+    # ------------------------------------------------------------- Colourways
+    # Thin like the China hooks: colourways_http holds the requests and
+    # colourways_lib the work. Pictures need the tool; the store write inside
+    # it needs an admin, which colourways_http checks again before publishing.
+    def _handle_colourways_get(self, path, query):
+        if not self._has_tool("colourways"):
+            self._json(403, {"error": "not available for this account"})
+            return
+        import colourways_http
+        colourways_http.get(self, path, query, admin=bool(self._admin_email()))
+
+    def _handle_colourways_post(self, path):
+        if not self._has_tool("colourways"):
+            self._json(403, {"error": "not available for this account"})
+            return
+        import colourways_http
+        colourways_http.post(self, path, actor=self._order_user(),
+                             admin=bool(self._admin_email()), hub_event=hub_event)
+
+    def _handle_china_public_get(self, path, query):
+        """The supplier's own page. No identity is read: the link's token is
+        the authorization, checked inside china_http on every request."""
+        import china_http
+        china_http.public_get(self, path, query, db=db)
+
+    def _handle_china_public_post(self, path):
+        import china_http
+        china_http.public_post(self, path, self.path.partition("?")[2],
+                               db=db, hub_event=hub_event)
+
+    def _handle_order_link_create(self):
+        """Staff mints a link with the agreed build and price baked in."""
+        if not self._has_tool("orders"):
+            self._json(403, {"error": "not available for this account"})
+            return
+        import order_link_lib
+        length = int(self.headers.get("Content-Length", 0))
+        try:
+            p = json.loads(self.rfile.read(min(length, 4096)).decode())
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            self._json(400, {"error": "bad request"})
+            return
+        conn = db()
+        try:
+            try:
+                link = order_link_lib.create_link(
+                    conn, product=p.get("product"), price_inr=p.get("price"),
+                    quantity=p.get("qty") or 1, source=p.get("source"),
+                    created_by=self._order_user())
+            except ValueError as e:
+                self._json(400, {"error": str(e)})
+                return
+            conn.commit()
+        finally:
+            conn.close()
+        self._json(200, {"ok": True,
+                         "url": f"https://ops.timelabsco.in/o/{link['token']}",
+                         **link})
+
+    def _handle_order_link_list(self):
+        """Recent links and what became of them, for the order form."""
+        if not self._has_tool("orders"):
+            self._json(403, {"error": "not available for this account"})
+            return
+        conn = db()
+        try:
+            rows = [dict(r) for r in conn.execute(
+                "SELECT l.token, l.created_at, l.product, l.price_inr, "
+                "l.quantity, l.source, l.status, l.expires_at, "
+                "o.order_no FROM order_links l "
+                "LEFT JOIN orders o ON o.id = l.order_id "
+                "ORDER BY l.id DESC LIMIT 20")]
+        finally:
+            conn.close()
+        self._json(200, {"links": rows})
+
+    def _handle_order_link_revoke(self):
+        if not self._has_tool("orders"):
+            self._json(403, {"error": "not available for this account"})
+            return
+        length = int(self.headers.get("Content-Length", 0))
+        try:
+            p = json.loads(self.rfile.read(min(length, 4096)).decode())
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            self._json(400, {"error": "bad request"})
+            return
+        token = str(p.get("token") or "")
+        conn = db()
+        try:
+            cur = conn.execute(
+                "UPDATE order_links SET status='revoked' "
+                "WHERE token=? AND status='open'", (token,))
+            conn.commit()
+        finally:
+            conn.close()
+        if not cur.rowcount:
+            self._json(404, {"error": "no open link with that token"})
+            return
+        self._json(200, {"ok": True})
 
     def _handle_boards_list(self):
         if not self._has_tool("board"):
@@ -5433,9 +6725,10 @@ footer{{margin-top:34px;color:var(--muted);font-size:12.5px;
                 "price_inr, notes, status, drive_link, photo_links, local_photos, case_style, "
                 "dial_colour, dial_style, case_colour, movement, watch_size, shopify_name, "
                 "ref_code, is_stock, financial_status, supplier_visible, shipment_id, bill_id, "
-                "shopify_order_id, shopify_cancelled_at, sale_total_paise "
+                "shopify_order_id, shopify_cancelled_at, sale_total_paise, "
+                "shopify_collected_paise, shopify_options "
                 "FROM orders WHERE COALESCE(local_hidden,0)=0 "
-                "ORDER BY id DESC LIMIT 100").fetchall()
+                "ORDER BY id DESC LIMIT ?", (ORDERS_LIST_LIMIT,)).fetchall()
             receipts = {}
             receipt_totals = {}
             if rows:
@@ -5461,9 +6754,13 @@ footer{{margin-top:34px;color:var(--muted);font-size:12.5px;
         conn.close()
         import google_api
         import order_stages
+        from_chat = _chat_sale_tags()
         out = []
         for row in rows:
             order = dict(row)
+            # Orders /root/admin-mail/chat_sales.py matched back to an Instagram
+            # chat: {"by": "phone"|"name", "ig": handle}. Absent when not matched.
+            order["from_chat"] = from_chat.get(str(order["id"]))
             order.update(outbound_badges.get(order["id"], {
                 "outbound_tracked": False,
                 "parcel_count": 0,
@@ -5486,10 +6783,16 @@ footer{{margin-top:34px;color:var(--muted);font-size:12.5px;
                 order["customer_payment_rev"] = _customer_payment_revision(
                     payment_rows, order.get("price_inr"), order.get("quantity") or 1,
                     order.get("sale_total_paise"))
+            else:
+                # How much Shopify has collected is payment detail, the same
+                # as the receipts above: accounts that cannot manage payments
+                # keep seeing only the paid / part-paid label.
+                order.pop("shopify_collected_paise", None)
             out.append(order)
         self._json(200, {"orders": out,
                          "can_manage_payments": can_manage_payments,
                          "labels": order_stages.LABELS,
+                         "limit": ORDERS_LIST_LIMIT,
                          "sheet_url": google_api.sheet_url()})
 
     def _handle_orders_parse(self):
@@ -5575,8 +6878,8 @@ footer{{margin-top:34px;color:var(--muted);font-size:12.5px;
             self._json(500, {"error": str(e)})
             return
         conn.close()
-        defaults = ["CC", "TLC", "Offkicks"]
-        sources = defaults + [s for s in used if s not in defaults]
+        from order_form import DEFAULT_SOURCES
+        sources = DEFAULT_SOURCES + [s for s in used if s not in DEFAULT_SOURCES]
         website = totals["website"] or 0
         self._json(200, {"sources": sources, "selling": sold,
                          "vocab": order_taxonomy.vocab(), "top_products": top_products,
@@ -5733,6 +7036,21 @@ footer{{margin-top:34px;color:var(--muted);font-size:12.5px;
                 conn.close()
                 self._json(409, {"error": "A cancelled order can't be sent to the supplier"})
                 return
+            # One order goes to one maker. An order sitting on a China order
+            # must not also land in Hannan's queue, or two people build it.
+            # Enforced here, not only by hiding the button in the order form.
+            if supplier_change and not before["supplier_visible"]:
+                import china_lib
+                try:
+                    china = china_lib.is_routed(conn, oid)
+                except sqlite3.OperationalError:
+                    china = None    # tables are created on the tool's first use
+                if china:
+                    conn.close()
+                    self._json(409, {
+                        "error": f"This order is on China order {china['code']}. "
+                                 "Take it off that order before sending it to Hannan."})
+                    return
             if (not supplier_change and before["supplier_visible"]
                     and (cur_status != order_stages.DEFAULT_STAGE
                          or before["shipment_id"] is not None
@@ -6680,8 +7998,28 @@ footer{{margin-top:34px;color:var(--muted);font-size:12.5px;
         if not os.path.isfile(path):
             self._json(404, {"error": "photo missing"})
             return
+        # A build card draws a ~150px reference photo. Serving the original
+        # for that meant 204 MB of /supplier/photo traffic in the fortnight to
+        # 2026-09-21 - roughly 690 KB per image, ~40 MB to open the queue cold
+        # on a phone. `t=1` asks for the same cached ~640px thumbnail Board
+        # already uses; the lightbox and the shareable card keep the original.
+        # _reference_thumb falls back to the source on any failure, so a
+        # thumbnail that cannot be built is a slow photo, never a missing one.
+        want_thumb = params.get("t") in ("1", "true", "yes")
+        if want_thumb:
+            thumb = _reference_thumb(path)
+            if thumb != path:
+                path = thumb
+            else:
+                want_thumb = False   # fell back: the ETag must say so
+
         revision = _order_photo_revision(names)
-        etag = f'"order-photo-{oid}-{idx}-{revision}"'
+        # The variant belongs in the ETag. Without it a full-size response
+        # already cached under this URL would 304 against a thumbnail request
+        # (and the reverse), and the browser would draw whichever it happened
+        # to hold.
+        variant = "t" if want_thumb else "f"
+        etag = f'"order-photo-{oid}-{idx}-{revision}-{variant}"'
         if self.headers.get("If-None-Match") == etag:
             self.send_response(304)
             self.send_header("ETag", etag)
@@ -6690,7 +8028,8 @@ footer{{margin-top:34px;color:var(--muted);font-size:12.5px;
             self.end_headers()
             return
         ext = os.path.splitext(path)[1].lower()
-        ctype = {".png": "image/png", ".webp": "image/webp"}.get(ext, "image/jpeg")
+        ctype = ("image/jpeg" if want_thumb
+                 else {".png": "image/png", ".webp": "image/webp"}.get(ext, "image/jpeg"))
         try:
             with open(path, "rb") as f:
                 data = f.read()
@@ -9603,6 +10942,91 @@ footer{{margin-top:34px;color:var(--muted);font-size:12.5px;
         hub_event("orders_bulk_update", f"{len(owned)} order(s): {what}", actor, app="orders")
         self._json(200, {"ok": True, "count": len(owned)})
 
+    def _handle_supplier_create(self):
+        """Log a build from the Builds page itself, instead of going round
+        through the order form. Owner's call, 2026-09-22: the supplier may do
+        this too, not only admin — they are the person actually standing in
+        front of the watch.
+
+        This is the only write path that lets an external account insert a row
+        into `orders`, so it is deliberately narrow:
+          * Every customer-identity column is left NULL. The payload is never
+            consulted for one, so no amount of crafting reaches name, phone,
+            email or address.
+          * is_stock=1 and price NULL. A build with no buyer is inventory; a
+            price here would record a sale that never happened, and price is
+            the one thing this role must never see or set.
+          * supplier_visible=1, status=pending. It is a build, so it is in the
+            queue from the moment it exists — it cannot become one of the
+            unrouted orders this whole change is about.
+          * The shared order_numbers sequence, allocated inside the same
+            BEGIN IMMEDIATE as the insert, so a build logged here takes a real
+            number in the one series every channel uses.
+        A repeat of the same product by the same person within ten minutes is
+        refused: on a phone a double-tap is far likelier than two identical
+        builds starting that close together, and only an admin can delete.
+        """
+        if not self._supplier_ok():
+            self._json(403, {"error": "not available for this account"})
+            return
+        actor = self._order_user()
+        length = int(self.headers.get("Content-Length", 0))
+        try:
+            p = json.loads(self.rfile.read(min(length, 4096)).decode())
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            self._json(400, {"error": "bad request"})
+            return
+        product = str(p.get("product", "")).strip()[:200]
+        if not product:
+            self._json(400, {"error": "say what is being built"})
+            return
+        notes = str(p.get("notes", "")).strip()[:400]
+        try:
+            qty = int(p.get("quantity") or 1)
+        except (TypeError, ValueError):
+            self._json(400, {"error": "quantity must be a whole number"})
+            return
+        if qty < 1 or qty > 100:
+            self._json(400, {"error": "quantity must be between 1 and 100"})
+            return
+
+        import order_numbers
+        import order_stages
+        import order_taxonomy
+        attrs = order_taxonomy.extract(product + " " + notes)
+        conn = db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            dupe = conn.execute(
+                "SELECT order_no FROM orders WHERE product=? AND source='builds' "
+                "AND received_at > datetime('now','-10 minutes') LIMIT 1",
+                (product,)).fetchone()
+            if dupe:
+                conn.rollback()
+                conn.close()
+                self._json(409, {"error": "that build was just added as #%s" % dupe[0]})
+                return
+            order_no = order_numbers.next_number(conn)
+            cur = conn.execute(
+                "INSERT INTO orders (product, quantity, notes, status, source, "
+                "is_stock, supplier_visible, order_no, case_style, dial_colour, "
+                "dial_style, case_colour, movement, watch_size) "
+                "VALUES (?,?,?,?,'builds',1,1,?,?,?,?,?,?,?)",
+                (product, qty, notes, order_stages.DEFAULT_STAGE, order_no,
+                 attrs.get("case_style"), attrs.get("dial_colour"),
+                 attrs.get("dial_style"), attrs.get("case_colour"),
+                 attrs.get("movement"), attrs.get("watch_size")))
+            oid = cur.lastrowid
+            order_event(conn, oid, "created", "Added from the build queue", actor)
+            conn.commit()
+        except sqlite3.Error as e:
+            conn.rollback()
+            conn.close()
+            self._json(500, {"error": str(e)})
+            return
+        conn.close()
+        self._json(200, {"ok": True, "id": oid, "order_no": order_no})
+
     def _handle_supplier_note(self):
         """Let the supplier say something back — 'dial is out of stock', 'sent
         today'. WhatsApp had this and a status dropdown alone doesn't; without
@@ -9653,7 +11077,7 @@ footer{{margin-top:34px;color:var(--muted);font-size:12.5px;
         customers_mod.ensure_schema(conn)
         rows = conn.execute(
             "SELECT * FROM customers ORDER BY total_spent DESC, orders_count DESC "
-            "LIMIT 200").fetchall()
+            "LIMIT ?", (CUSTOMERS_LIST_LIMIT,)).fetchall()
         conn.close()
         out = []
         for r in rows:
@@ -10366,6 +11790,19 @@ footer{{margin-top:34px;color:var(--muted);font-size:12.5px;
 
     def do_POST(self):
         path = self.path.split("?")[0]
+        # Public customer submit for a prefilled order link. First and
+        # self-contained for the same reason /rb/ is in do_GET: it is reached
+        # with no identity at all and must never fall through to a handler
+        # that assumes one.
+        if path.startswith("/o/") and path.endswith("/submit"):
+            self._handle_order_link_submit(path)
+            return
+        # The China supplier's own page writes here (her prices, photos and
+        # shipped mark). Same rule as above: public, token-authorized, and
+        # kept ahead of every handler that assumes a signed-in identity.
+        if path.startswith("/cn/"):
+            self._handle_china_public_post(path)
+            return
         if path == "/send":
             self._handle_send()
         elif path == "/research/run":
@@ -10402,10 +11839,18 @@ footer{{margin-top:34px;color:var(--muted);font-size:12.5px;
             self._handle_orders_update()
         elif path == "/orders/customer-payment":
             self._handle_order_customer_payment()
+        elif path == "/orders/link/create":
+            self._handle_order_link_create()
+        elif path == "/orders/link/revoke":
+            self._handle_order_link_revoke()
         elif path == "/orders/photos/update":
             self._handle_order_photos_update()
         elif path == "/orders/items/relabel":
             self._handle_order_items_relabel()
+        elif path.startswith("/china/"):
+            self._handle_china_post(path)
+        elif path.startswith("/colourways/"):
+            self._handle_colourways_post(path)
         elif path == "/outbound/parcel/create":
             self._handle_outbound_parcel_create()
         elif path == "/outbound/parcel/update":
@@ -10416,10 +11861,16 @@ footer{{margin-top:34px;color:var(--muted);font-size:12.5px;
             self._handle_outbound_costs_finalize()
         elif path == "/outbound/label/upload":
             self._handle_outbound_label_upload()
+        elif path == "/meetings/sync":
+            self._handle_meetings_sync()
+        elif path == "/meetings/item/status":
+            self._handle_meetings_item_status()
         elif path == "/supplier/status":
             self._handle_supplier_status()
         elif path == "/supplier/photos/update":
             self._handle_order_photos_update(supplier_only=True)
+        elif path == "/supplier/create":
+            self._handle_supplier_create()
         elif path == "/supplier/note":
             self._handle_supplier_note()
         elif path == "/supplier/tracking":
@@ -10480,6 +11931,26 @@ footer{{margin-top:34px;color:var(--muted);font-size:12.5px;
             self._handle_access_set()
         elif path == "/access/invite":
             self._handle_access_invite()
+        elif path == "/renders/project/new":
+            self._handle_renders_project_new()
+        elif path == "/renders/project/save":
+            self._handle_renders_project_save()
+        elif path == "/renders/generate":
+            self._handle_renders_generate()
+        elif path == "/renders/vertex":
+            self._handle_renders_vertex()
+        elif path == "/renders/key":
+            self._handle_renders_key_save()
+        elif path == "/renders/rule":
+            self._handle_renders_rule_save()
+        elif path == "/renders/learn":
+            self._handle_renders_learn()
+        elif path == "/renders/batch":
+            self._handle_renders_batch_start()
+        elif path == "/renders/verdict":
+            self._handle_renders_verdict()
+        elif path == "/studio/render":
+            self._handle_studio_render()
         elif path == "/shopify/product/ai-draft":
             self._handle_shopify_ai_draft()
         elif path == "/shopify/product/create":

@@ -34,20 +34,26 @@ def gather():
     conn.row_factory = sqlite3.Row
     f = {}
 
+    # Archived rows are excluded everywhere in this brief, matching
+    # context_sync.py. An archived order keeps its old status and its old
+    # value, so counting it reports work and revenue that no longer exists.
+    LIVE = "COALESCE(local_hidden,0)=0"
     f["orders_7d"] = conn.execute(
-        "SELECT COUNT(*) FROM orders WHERE received_at >= date('now','-7 day')"
-    ).fetchone()[0]
+        "SELECT COUNT(*) FROM orders WHERE " + LIVE +
+        " AND received_at >= date('now','-7 day')").fetchone()[0]
     f["orders_prev7"] = conn.execute(
-        "SELECT COUNT(*) FROM orders WHERE received_at >= date('now','-14 day') "
+        "SELECT COUNT(*) FROM orders WHERE " + LIVE +
+        " AND received_at >= date('now','-14 day') "
         "AND received_at < date('now','-7 day')").fetchone()[0]
     f["value_7d"] = conn.execute(
         "SELECT COALESCE(SUM(COALESCE(sale_total_paise/100.0, "
         "COALESCE(price_inr,0)*COALESCE(quantity,1))),0) FROM orders "
-        "WHERE received_at >= date('now','-7 day')").fetchone()[0]
+        "WHERE " + LIVE +
+        " AND received_at >= date('now','-7 day')").fetchone()[0]
 
     f["selling"] = [dict(r) for r in conn.execute(
-        "SELECT product, COUNT(*) n FROM orders "
-        "WHERE received_at >= date('now','-30 day') AND product IS NOT NULL "
+        "SELECT product, COUNT(*) n FROM orders WHERE " + LIVE +
+        " AND received_at >= date('now','-30 day') AND product IS NOT NULL "
         "GROUP BY product ORDER BY n DESC LIMIT 5")]
 
     # Builds sitting in one stage for a while. "Stuck" is the useful word:
@@ -56,6 +62,7 @@ def gather():
         "SELECT o.id, o.product, o.status, "
         "  (SELECT MAX(created_at) FROM order_events e WHERE e.order_id=o.id) last_move "
         "FROM orders o WHERE o.supplier_visible=1 "
+        "  AND COALESCE(o.local_hidden,0)=0 "
         "  AND o.status NOT IN ('delivered','cancelled','shipped') "
         "  AND COALESCE((SELECT MAX(created_at) FROM order_events e WHERE e.order_id=o.id), "
         "      o.received_at) < datetime('now','-7 day') "

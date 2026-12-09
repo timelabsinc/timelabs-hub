@@ -263,7 +263,8 @@ def fetch_logged_orders(limit=2000):
             "COALESCE(sale_total_paise/100.0, "
             "COALESCE(price_inr,0)*COALESCE(quantity,1)) AS order_total, "
             "quantity, status, source, sender_number, chat_id, id, shopify_order_id, "
-            "shopify_name, financial_status, COALESCE(is_stock,0) FROM orders "
+            "shopify_name, financial_status, COALESCE(is_stock,0), local_photos "
+            "FROM orders "
             f"WHERE received_at >= date('now', '-{LOOKBACK_DAYS} days') "
             "AND COALESCE(local_hidden,0)=0 "
             "ORDER BY id DESC LIMIT ?", (limit,)
@@ -284,12 +285,58 @@ def fetch_logged_orders(limit=2000):
                     # the orders on screen
                     "source": src, "ref": r[11] or "", "id": r[9],
                     "shopify_id": r[10] or "",
+                    "photo": _has_photo(r[14]),
                     "is_sale": (
                         (r[5] or "").lower() != "cancelled"
                         and (r[12] or "").lower() not in ("refunded", "voided")
                         and not bool(r[13])
                     )})
     return out
+
+
+def _has_photo(local_photos):
+    """True when an order has at least one reference photo on our own disk."""
+    try:
+        names = json.loads(local_photos) if local_photos else []
+    except ValueError:
+        return False
+    return isinstance(names, list) and any(isinstance(n, str) and n for n in names)
+
+
+def order_thumb(o):
+    """The order's first reference photo as a small square.
+
+    The image comes from the same role-checked endpoint the Orders page uses,
+    asked for by order id and position, never by file name, and in its small
+    cached size. An order with no photo, or a viewer who may not see order
+    photos, gets the empty square, so every row still lines up.
+    """
+    if not (o.get("id") and o.get("photo")):
+        return '<span class="o-thumb"></span>'
+    return ('<span class="o-thumb"><img src="/ops/agent/api/orders/photo?id='
+            f'{int(o["id"])}&amp;n=0&amp;t=1" alt="" width="44" height="44" '
+            'loading="lazy" decoding="async" onerror="this.remove()"></span>')
+
+
+def order_href(o):
+    """Where an order row on Home leads: that order's card on the Orders page.
+
+    A row that exists only on Shopify so far (not yet in our own order log) has
+    no id and no card to open, so it gets no link.
+    """
+    return f'/ops/order-form.html#order-{int(o["id"])}' if o.get("id") else ""
+
+
+def order_attr(o):
+    """The row attribute that makes the whole row follow its link."""
+    href = order_href(o)
+    return f' data-href="{href}"' if href else ""
+
+
+def order_open(o, label_html):
+    """`label_html` as the row's link, or unchanged when the row has none."""
+    href = order_href(o)
+    return f'<a class="o-open" href="{href}">{label_html}</a>' if href else label_html
 
 
 def fetch_shopify_orders(limit=250):
@@ -331,16 +378,28 @@ def fetch_shopify_orders(limit=250):
     return out
 
 
-def fetch_orders(limit=None):
-    """Every order, whatever door it came through, newest first."""
+def fetch_orders(limit=None, gap_fill=True):
+    """Every order, whatever door it came through, newest first.
+
+    `gap_fill=False` reads the local order log only. The five-minute refresh
+    uses it: it runs straight after the sync, so there is no gap to fill and
+    no reason to call Shopify again.
+    """
     logged = fetch_logged_orders()
     synced = {o.get("shopify_id") for o in logged if o.get("shopify_id")}
     # Shopify sync already writes storefront orders into the local canonical
     # log. Keep the live fetch only as a gap-filler for orders newer than the
     # five-minute sync, otherwise Home shows and totals each storefront order
     # twice.
-    live = [o for o in fetch_shopify_orders()
-            if not o.get("shopify_id") or o.get("shopify_id") not in synced]
+    # The live fetch is not limited by date, and `synced` only knows the orders
+    # inside the window. Without this cut every storefront order older than
+    # the window came back as an unsynced "gap" row, so the totals labelled
+    # "last 90 days" also counted the store's whole earlier history.
+    cutoff = (datetime.datetime.now(datetime.timezone.utc)
+              - datetime.timedelta(days=LOOKBACK_DAYS)).strftime("%Y-%m-%d")
+    live = [o for o in (fetch_shopify_orders() if gap_fill else [])
+            if (not o.get("shopify_id") or o.get("shopify_id") not in synced)
+            and (o.get("when") or "")[:10] >= cutoff]
     merged = logged + live
     merged.sort(key=lambda o: o.get("when") or "", reverse=True)
     return merged[:limit] if limit is not None else merged
@@ -363,10 +422,28 @@ def fetch_order_attention():
             "              AND COALESCE(is_stock,0)=0 THEN 1 ELSE 0 END), "
             "SUM(CASE WHEN status='pending' AND COALESCE(supplier_visible,0)=1 "
             "              THEN 1 ELSE 0 END), "
+            # Per-build tracking was deliberately removed from the Builds page
+            # (supplier.py: "Per-build tracking is gone"), so counting empty
+            # orders.tracking_code asked for something no control can supply -
+            # the card could never be cleared and had sat there for weeks. The
+            # courier reference now lives on the batch, which does have a
+            # control. Count a build as unfollowable only when neither it nor
+            # its batch carries one; a build on no batch at all counts too,
+            # because there is then nothing anywhere to follow.
             "SUM(CASE WHEN status='shipped' AND COALESCE(supplier_visible,0)=1 "
-            "              AND COALESCE(tracking_code,'')='' THEN 1 ELSE 0 END), "
+            "              AND COALESCE(tracking_code,'')='' "
+            "              AND COALESCE((SELECT b.tracking_code FROM supplier_bills b "
+            "                            WHERE b.id=orders.bill_id),'')='' "
+            "         THEN 1 ELSE 0 END), "
             "SUM(CASE WHEN status='received' AND COALESCE(supplier_visible,0)=1 "
-            "              THEN 1 ELSE 0 END) "
+            "              THEN 1 ELSE 0 END), "
+            # How long the oldest undecided order has been sitting. A bare
+            # count reads the same on day 1 and day 42, so the card could
+            # never distinguish "took an order this morning" from "forgot
+            # about this one six weeks ago" - which is exactly what happened.
+            "MAX(CASE WHEN status='pending' AND COALESCE(supplier_visible,0)=0 "
+            "              AND COALESCE(is_stock,0)=0 "
+            "         THEN CAST(julianday('now')-julianday(received_at) AS INTEGER) END) "
             "FROM orders WHERE COALESCE(local_hidden,0)=0"
         ).fetchone()
         conn.close()
@@ -375,10 +452,12 @@ def fetch_order_attention():
             "supplier_waiting": int(row[1] or 0),
             "tracking": int(row[2] or 0),
             "received": int(row[3] or 0),
+            "review_oldest_days": int(row[4] or 0),
         }
     except Exception as e:
         print(f"[home-attention] {e}", file=sys.stderr)
-        return {"review": 0, "supplier_waiting": 0, "tracking": 0, "received": 0}
+        return {"review": 0, "supplier_waiting": 0, "tracking": 0, "received": 0,
+                "review_oldest_days": 0}
 
 
 SOURCE_LABEL = {"website": "Website", "form": "Order form",
@@ -406,6 +485,53 @@ def order_source_pill(src):
     auto = " auto" if src == "website" else ""
     return (f'<span class="osrc{auto}">'
             f'{html.escape(source_label(src))}</span>')
+
+
+IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+
+
+def when_ist(stamp):
+    """`2026-11-27 11:32` as stored (UTC) becomes `27 Nov, 5:02 pm` in India.
+
+    Order times are stored in UTC and Home printed them raw, so every time
+    read five and a half hours early. A value with no clock time is shown as
+    the bare date rather than shifted.
+    """
+    text = (stamp or "").strip().replace("T", " ")
+    try:
+        t = datetime.datetime.strptime(text[:16], "%Y-%m-%d %H:%M")
+    except ValueError:
+        try:
+            t = datetime.datetime.strptime(text[:10], "%Y-%m-%d")
+        except ValueError:
+            return text
+        return f"{t.day} {t.strftime('%b')}"
+    t = t.replace(tzinfo=datetime.timezone.utc).astimezone(IST)
+    return (f"{t.day} {t.strftime('%b')}, {t.hour % 12 or 12}:{t.minute:02d} "
+            f"{'am' if t.hour < 12 else 'pm'}")
+
+
+def order_status_label(status):
+    """The stage name people see on the Orders page, not the stored key.
+
+    A storefront order the sync has not logged yet carries Shopify's payment
+    status here instead of a stage, so anything unknown is only tidied up.
+    """
+    import order_stages
+    key = (status or "new").strip().lower()
+    if key in order_stages.LABELS:
+        return order_stages.label(key)
+    return key.replace("_", " ").capitalize()
+
+
+def clean_name(name):
+    """Shopify stores "." as the surname when a buyer gives only one name."""
+    return re.sub(r"\s+\.$", "", name or "") or "—"
+
+
+def _region(name, body, attrs=""):
+    """Mark a part of Home that `refresh_orders` re-renders on its own."""
+    return f"<!--labs:{name}{attrs}-->{body}<!--/labs:{name}-->"
 
 
 def product_analytics(top=8):
@@ -638,30 +764,28 @@ def status_pill(source):
     )
 
 
-def render(shopify, ga4, meta, generated_at, analysis, findings, plan, plan_done,
-           orders, content, health, research, research_count):
-    research_html = ""
-    if research:
-        created, source, report_md = research
-        research_html = (
-            '<section><h2>Competition research</h2><div class="panel">'
-            f'<div class="research-bar"><span class="f-meta">run {research_count} · '
-            f'{html.escape(created[:16])} · by {html.escape(source)}</span>'
-            '<button id="researchBtn" onclick="runResearch(this)">Run fresh analysis</button></div>'
-            f'<details open class="research-body"><summary>Latest report</summary>'
-            f'<div class="md">{md_to_html(report_md)}</div></details>'
-            '<p class="f-note">Fresh runs take 2–4 minutes — the agent researches the live web, '
-            'then this section updates. Older runs stay in the database for comparison '
-            '(ask the agent: "compare the last two competition reports").</p>'
-            '</div></section>'
-        )
-    health_html = "".join(
-        f'<span class="chiplet {"ok" if ok else "bad"}">{html.escape(label)}</span>'
-        for label, ok in health
-    )
+def order_blocks(orders, blocked, unhealthy):
+    """The three parts of Home that come from the order log.
+
+    Home is rebuilt once a night because its traffic and ad numbers come from
+    slow outside services. Orders move all day, so their parts are built here,
+    apart from the rest, and `refresh_orders` re-renders just these after
+    every Shopify sync. `blocked` and `unhealthy` come from the plan and the
+    system checks; they only feed the "open" total, and ride along in the
+    marker so the refresh can reuse them without asking anything else. The
+    window in days rides there too: the 7d/30d/90d switch on Home rebuilds
+    this same page for another window, and the refresh has to keep to it.
+    """
+    updated = when_ist(time.strftime("%Y-%m-%d %H:%M", time.gmtime()))
     attention = fetch_order_attention()
-    blocked = sum(1 for item in plan if item[5] == "blocked")
-    unhealthy = sum(1 for _label, ok in health if not ok)
+    # The age, not the count, is what makes this urgent: an order nobody routed
+    # is invisible in a date-sorted list. A week is patient; a fortnight is a
+    # problem the card should shout about.
+    review_age = attention.pop("review_oldest_days", 0)
+    review_note = ("Decide whether each build goes to the supplier or stays with us."
+                   if review_age < 3 else
+                   f"Oldest has been waiting {review_age} days for that decision.")
+    review_tone = "" if review_age < 3 else ("warn" if review_age < 14 else "bad")
 
     def attention_card(count, title, note, href, tone=""):
         if not count:
@@ -677,14 +801,14 @@ def render(shopify, ga4, meta, generated_at, analysis, findings, plan, plan_done
 
     attention_cards = "".join((
         attention_card(attention["review"], "Orders awaiting review",
-                       "Check the details, then decide whether each build goes to the supplier.",
-                       "/ops/order-form.html"),
+                       review_note,
+                       "/ops/order-form.html#route", review_tone),
         attention_card(attention["supplier_waiting"], "Builds awaiting acknowledgement",
                        "These have been shared but have not moved beyond Pending.",
                        "/ops/supplier.html", "warn"),
-        attention_card(attention["tracking"], "Shipped builds missing tracking",
-                       "Add the shipment reference so arrival can be followed.",
-                       "/ops/supplier.html", "warn"),
+        attention_card(attention["tracking"], "Shipped builds nobody can follow",
+                       "Neither the build nor its batch carries a courier reference yet.",
+                       "/ops/supplier.html#batches", "warn"),
         attention_card(attention["received"], "Received builds to finish",
                        "Review received builds and move completed orders forward.",
                        "/ops/supplier.html"),
@@ -708,7 +832,7 @@ def render(shopify, ga4, meta, generated_at, analysis, findings, plan, plan_done
         f'<span class="action-total num">{attention_total} open</span></div>'
         f'<div class="action-grid">{attention_cards}</div>'
         '<div class="action-quick" aria-label="Quick actions">'
-        '<a href="/ops/order-form.html">Log an order</a>'
+        '<a href="/ops/order-form.html#new">Log an order</a>'
         '<a href="/drop/">Upload to Drop</a>'
         '<a href="/ops/command.html">Ask Labs</a></div></section>'
     )
@@ -721,15 +845,19 @@ def render(shopify, ga4, meta, generated_at, analysis, findings, plan, plan_done
                          for s, n in sorted(by_src.items(), key=lambda kv: -kv[1]))
         sale_orders = [o for o in orders if o.get("is_sale")]
         total_rev = sum(o["amount"] for o in sale_orders)
+        # Every cell is named so the phone layout in hub_shell.ORDERS_CSS can
+        # stack a row into three short lines instead of seven squeezed columns.
         rows = "".join(
-            f'<tr><td class="num">{html.escape(o["when"])}</td>'
-            f'<td>{order_source_pill(o["source"])}</td>'
-            f'<td>{html.escape(o["customer"])}'
-            + (f' <span class="f-meta num">{html.escape(o["ref"])}</span>' if o["ref"] else "")
-            + f'</td><td>{html.escape(o["product"])}</td>'
-            f'<td class="n num">{fmt_inr(o["amount"]) if o["amount"] else "—"}</td>'
-            f'<td class="n num">{o["qty"]}</td>'
-            f'<td>{html.escape(o["status"] or "new")}</td></tr>'
+            f'<tr{order_attr(o)}><td class="o-pic">{order_thumb(o)}</td>'
+            f'<td class="num o-when">{html.escape(when_ist(o["when"]))}</td>'
+            f'<td class="o-src">{order_source_pill(o["source"])}</td>'
+            f'<td class="o-cust">{order_open(o, html.escape(clean_name(o["customer"])))}'
+            + (f' <span class="f-meta num o-ref">{html.escape(o["ref"])}</span>' if o["ref"] else "")
+            + f'</td><td class="o-prod">{html.escape(o["product"])}</td>'
+            f'<td class="n num o-val">{fmt_inr(o["amount"]) if o["amount"] else "—"}</td>'
+            f'<td class="n num o-qty{" one" if o["qty"] == 1 else ""}">'
+            f'<span class="o-x">&#215;&nbsp;</span>{o["qty"]}</td>'
+            f'<td class="o-stage">{html.escape(order_status_label(o["status"]))}</td></tr>'
             for o in orders[:40]
         )
         top, slow = product_analytics()
@@ -764,10 +892,13 @@ def render(shopify, ga4, meta, generated_at, analysis, findings, plan, plan_done
             '</div>'
             f'<p class="f-note" style="margin-top:10px">{mix} &nbsp;·&nbsp; '
             f'{len(orders)} operational record{"s" if len(orders) != 1 else ""} · '
-            f'last {LOOKBACK_DAYS} days · table shows latest {min(40, len(orders))}</p></div>'
+            f'last {LOOKBACK_DAYS} days · table shows latest {min(40, len(orders))} · '
+            f'updated {html.escape(updated)}</p></div>'
             '<div class="panel tscroll" style="margin-top:10px">'
-            '<table><thead><tr><th>When</th><th>Source</th><th>Customer</th><th>Product</th>'
-            '<th class="n">Value</th><th class="n">Qty</th><th>Status</th></tr></thead>'
+            '<table class="otable"><thead><tr><th class="o-pic"></th><th class="o-when">When</th>'
+            '<th class="o-src">Source</th><th class="o-cust">Customer</th><th>Product</th>'
+            '<th class="n o-val">Value</th><th class="n o-qty">Qty</th>'
+            '<th class="o-stage">Status</th></tr></thead>'
             f'<tbody>{rows}</tbody></table></div></section>'
             '<section><h2>What&#8217;s selling</h2><div class="panel">'
             f'{sell_rows}{slow_html}'
@@ -779,24 +910,57 @@ def render(shopify, ga4, meta, generated_at, analysis, findings, plan, plan_done
         orders_html = (
             '<section><h2>Orders — every source</h2><div class="panel">'
             '<p class="empty">No orders in this window yet. They appear here automatically from '
-            'the storefront, the <a href="/ops/order-form.html">order form</a>, and WhatsApp capture.</p>'
+            'the storefront, the <a href="/ops/order-form.html#new">order form</a>, and WhatsApp capture.</p>'
             '</div></section>'
         )
     overview_orders_html = ""
     if orders:
         rows = "".join(
-            f'<div class="oo-row"><span class="f-meta num">{html.escape(o["when"])}</span>'
+            f'<div class="oo-row"{order_attr(o)}><span class="f-meta num">{html.escape(when_ist(o["when"]))}</span>'
             f'{order_source_pill(o["source"])}'
-            f'<b>{html.escape(o["product"])}</b>'
+            f'<b>{order_open(o, html.escape(o["product"]))}</b>'
             f'<span class="num">{fmt_inr(o["amount"]) if o["amount"] else "—"}</span></div>'
             for o in orders[:4]
         )
         overview_orders_html = (
             '<section><h2>Latest orders</h2><div class="panel">' + rows +
             '<p class="f-note"><a href="#orders" onclick="showTab(\'orders\')">All orders &#8594;</a>'
-            ' &nbsp;·&nbsp; <a href="/ops/order-form.html">Log an order &#8594;</a></p>'
+            ' &nbsp;·&nbsp; <a href="/ops/order-form.html#new">Log an order &#8594;</a></p>'
             '</div></section>'
         )
+    return (
+        _region("attention", attention_html,
+                f" blocked={blocked} unhealthy={unhealthy} days={LOOKBACK_DAYS}"),
+        _region("orders", orders_html),
+        _region("orders-latest", overview_orders_html),
+    )
+
+
+def render(shopify, ga4, meta, generated_at, analysis, findings, plan, plan_done,
+           orders, content, health, research, research_count):
+    research_html = ""
+    if research:
+        created, source, report_md = research
+        research_html = (
+            '<section><h2>Competition research</h2><div class="panel">'
+            f'<div class="research-bar"><span class="f-meta">run {research_count} · '
+            f'{html.escape(created[:16])} · by {html.escape(source)}</span>'
+            '<button id="researchBtn" onclick="runResearch(this)">Run fresh analysis</button></div>'
+            f'<details open class="research-body"><summary>Latest report</summary>'
+            f'<div class="md">{md_to_html(report_md)}</div></details>'
+            '<p class="f-note">Fresh runs take 2–4 minutes — the agent researches the live web, '
+            'then this section updates. Older runs stay in the database for comparison '
+            '(ask the agent: "compare the last two competition reports").</p>'
+            '</div></section>'
+        )
+    health_html = "".join(
+        f'<span class="chiplet {"ok" if ok else "bad"}">{html.escape(label)}</span>'
+        for label, ok in health
+    )
+    blocked = sum(1 for item in plan if item[5] == "blocked")
+    unhealthy = sum(1 for _label, ok in health if not ok)
+    attention_html, orders_html, overview_orders_html = order_blocks(
+        orders, blocked, unhealthy)
     drop_recent = fetch_drop_recent()
     drop_html = ""
     if drop_recent:
@@ -1011,6 +1175,59 @@ def render(shopify, ga4, meta, generated_at, analysis, findings, plan, plan_done
     )
 
 
+ORDER_REGIONS = ("attention", "orders", "orders-latest")
+
+
+def refresh_orders():
+    """Re-render only the order parts of the live Home page.
+
+    Runs after every Shopify sync (ExecStartPost on ops-order-sync.service),
+    so a new order shows on Home within about five minutes instead of the
+    next morning. It reads the local order log and nothing else: no Shopify,
+    GA4, Meta or analysis call. Everything outside the three marked regions
+    stays exactly as the nightly build wrote it. Returns True when the page
+    was written.
+    """
+    try:
+        with open(OUT_PATH, encoding="utf-8") as f:
+            page = f.read()
+    except OSError as e:
+        print(f"[home-orders] cannot read {OUT_PATH}: {e}", file=sys.stderr)
+        return False
+    found = re.search(
+        r"<!--labs:attention blocked=(\d+) unhealthy=(\d+)(?: days=(\d+))?-->", page)
+    if not found:
+        print("[home-orders] Home has no order markers yet; the next full "
+              "build adds them", file=sys.stderr)
+        return False
+    # Home may have been rebuilt for 7 or 30 days from the switch at the top
+    # of the page. Keep to the window the page was built for, or the order
+    # panel would jump back to 90 days at the next sync while every other
+    # number on the page still showed the shorter window.
+    global LOOKBACK_DAYS
+    if found.group(3) and int(found.group(3)) in (7, 30, 90):
+        LOOKBACK_DAYS = int(found.group(3))
+    blocks = order_blocks(fetch_orders(gap_fill=False),
+                          int(found.group(1)), int(found.group(2)))
+    fresh = page
+    for name, block in zip(ORDER_REGIONS, blocks):
+        pattern = re.compile(
+            rf"<!--labs:{name}(?: [^>]*)?-->.*?<!--/labs:{name}-->", re.S)
+        fresh, n = pattern.subn(lambda _m, block=block: block, fresh)
+        if n != 1:
+            print(f"[home-orders] expected one `{name}` region on Home, found "
+                  f"{n}; left the page alone", file=sys.stderr)
+            return False
+    # Its own temp name: the nightly build writes through index.html.tmp.
+    tmp = OUT_PATH + ".orders.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(fresh)
+    os.replace(tmp, OUT_PATH)
+    subprocess.run(["chown", "www-data:www-data", OUT_PATH], check=True)
+    print(f"[home-orders] refreshed the order parts of {OUT_PATH}")
+    return True
+
+
 def main():
     build_failures = []
     shopify = {"connected": False}
@@ -1105,7 +1322,9 @@ def main():
     generators = ("command", "tools", "blog", "product_updater", "product_builder",
                   "content_updater", "theme_editor", "files", "order_form",
                   "supplier", "access", "architecture", "blog_uploader",
-                  "drop_chrome", "reddit", "instagram_audit", "board")
+                  "drop_chrome", "reddit", "instagram_audit", "board", "meetings",
+                  "studio", "renders", "colourways", "china", "website_insights",
+                  "website_visits")
     for mod in generators:
         try:
             __import__(mod).build()
@@ -1142,4 +1361,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if "--orders-only" in sys.argv[1:]:
+        sys.exit(0 if refresh_orders() else 1)
     main()

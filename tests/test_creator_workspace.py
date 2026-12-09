@@ -1,14 +1,15 @@
 import json
 import pathlib
 import subprocess
+import sys
 import unittest
 from unittest import mock
 
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
 import access_store
 import creator_interview
-
-
-ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
 class CreatorWorkspaceTests(unittest.TestCase):

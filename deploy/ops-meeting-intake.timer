@@ -1,0 +1,15 @@
+[Unit]
+Description=Read new meeting notes every 30 minutes
+
+[Timer]
+# Half-hourly rather than every few minutes: tl;dv takes minutes to post its
+# notes after a call ends, extraction drives Hermes, and nothing downstream
+# needs a meeting the moment it finishes. The coverage check has its own grace
+# window so a call that just ended is never reported as unrecorded.
+OnBootSec=8min
+OnUnitActiveSec=30min
+AccuracySec=2min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

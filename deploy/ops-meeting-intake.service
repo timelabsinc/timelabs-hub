@@ -1,0 +1,12 @@
+[Unit]
+Description=Labs OS meeting intake (read notes, rank items, check coverage)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/ops-dashboard
+# System python: meeting_intake imports only stdlib plus google_api, which is
+# stdlib-only for exactly this reason. No imaging venv needed.
+ExecStart=/usr/bin/python3 /root/ops-dashboard/meeting_intake.py --sync
+TimeoutStartSec=2400

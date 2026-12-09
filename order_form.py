@@ -39,7 +39,13 @@ OUT = "/var/www/ops/order-form.html"
 # importable from here for the handlers that already do `from order_form import
 # STATUSES`.
 from order_stages import STATUSES, STAGES, LABELS as STAGE_LABELS  # noqa: F401
-DEFAULT_SOURCES = ["CC", "TLC", "Offkicks"]
+# Where an order came from. CC is the Culture Circle marketplace (confirmed by
+# the owner 2026-08-16 — it is not a person and not chat sales, which matters
+# because 12 of 31 live orders carry it). Instagram and WhatsApp were absent
+# until 2026-08-16 even though DMs are where most sales actually close, so
+# channel reporting could never attribute the channel that mattered.
+# agent_chat_server's /orders/meta imports this list; there is no second copy.
+DEFAULT_SOURCES = ["Instagram", "WhatsApp", "CC", "TLC", "Offkicks"]
 
 OF_CSS = r"""
   /* currentColor + underline rather than a bordered pill: the toast's own
@@ -183,6 +189,8 @@ OF_CSS = r"""
     justify-content:center;padding:15px;font-size:16px;margin-top:2px;}
   .btn.primary[disabled]{opacity:.42;cursor:not-allowed;}
   .supplier-toggle{white-space:nowrap;}
+  .china-send{white-space:nowrap;margin-top:4px;}
+  a.supplier-toggle{text-decoration:none;display:inline-block;}
   .supplier-toggle.sent{background:var(--good-bg);border-color:transparent;color:var(--good);}
   .supplier-toggle[disabled]{opacity:.7;cursor:default;transform:none;}
   .savehint{text-align:center;font-size:12px;color:var(--muted);margin-top:9px;}
@@ -196,7 +204,26 @@ OF_CSS = r"""
   .sec-head h2{font-size:15.5px;margin:0;}
   .sec-head .sp{flex:1;}
   .sec-head a{font-size:12.5px;color:var(--accent);}
+  /* Adding an order is the one thing people do from the list, so it sits in
+     the list's own header. On a phone the count and the sheet link drop to a
+     second line (.brk) and the heading and the button keep the first. */
+  .newbtn{background:var(--ink);color:var(--bg);border:1px solid var(--ink);
+    border-radius:var(--r-s);padding:8px 13px;font:inherit;font-size:13px;font-weight:650;
+    white-space:nowrap;cursor:pointer;align-self:center;-webkit-appearance:none;appearance:none;}
+  .sec-head .brk{flex-basis:100%;height:0;}
+  @media(min-width:900px){
+    .sec-head .brk{display:none;}
+    .sec-head .newbtn{order:5;}
+  }
   .tbl-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch;}
+  /* Live search over a loaded table. 16px like .pin, for the same iOS reason. */
+  .tsearch{width:100%;font-size:16px;border:1px solid var(--border);border-radius:var(--r-s);
+    background:var(--bg);color:var(--ink);padding:11px 13px;margin:0 0 12px;
+    font-family:inherit;transition:border-color .13s,box-shadow .13s;-webkit-appearance:none;
+    appearance:none;}
+  .tsearch:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-bg);}
+  .tsearch::-webkit-search-cancel-button{-webkit-appearance:none;appearance:none;}
+  .tcount{font-size:12px;color:var(--muted);white-space:nowrap;}
   table.dt{width:100%;border-collapse:collapse;font-size:13.5px;min-width:820px;}
   table.dt th{text-align:left;font-size:11px;font-weight:650;color:var(--muted);
     text-transform:uppercase;letter-spacing:.04em;padding:0 10px 9px;white-space:nowrap;}
@@ -213,8 +240,26 @@ OF_CSS = r"""
   .pill.vip{color:var(--accent);background:var(--accent-bg);}
   .pill.paid{color:var(--good);background:var(--good-bg);}
   .pill.partpaid{color:var(--accent);background:var(--accent-bg);}
+  /* An order nobody decided on — ours to build, or the supplier's. It reads
+     as a normal pending order in a list sorted by date, which is exactly how
+     one ends up 42 days old. Amber for the first week, red after. */
+  .pill.unrouted{color:var(--accent);background:var(--accent-bg);margin-top:4px;}
+  .pill.unrouted.late{color:var(--bad);background:var(--bad-bg);}
+  /* Matched to an Instagram chat by chat_sales.py. A name match is a guess
+     worth a glance, so it is dashed and carries a question mark. */
+  .pill.chat{color:var(--good);background:var(--good-bg);margin-top:4px;}
+  .pill.chat.guess{background:transparent;border:1px dashed var(--good);}
+  .routechip{border:1px solid var(--bad);background:var(--bad-bg);color:var(--bad);
+    font:inherit;font-size:12px;font-weight:650;border-radius:999px;padding:5px 11px;
+    cursor:pointer;-webkit-appearance:none;appearance:none;}
+  .routechip[aria-pressed="true"]{background:var(--bad);color:var(--bg);border-color:var(--bad);}
   .empty{color:var(--muted);font-size:13.5px;padding:16px 2px;}
 
+  .rowmore{display:none;align-items:center;border:1px solid var(--border);
+    background:var(--card);color:var(--muted);font:inherit;font-size:11.5px;
+    font-weight:650;border-radius:6px;padding:5px 10px;cursor:pointer;
+    -webkit-appearance:none;appearance:none;}
+  .rowmore:active{background:var(--card-2);}
   /* the same rows as stacked cards on a phone */
   @media(max-width:720px){
     table.dt{min-width:0;display:block;}
@@ -226,6 +271,109 @@ OF_CSS = r"""
     table.dt td:before{content:attr(data-l);display:block;font-size:10.5px;font-weight:650;
       color:var(--muted);text-transform:uppercase;letter-spacing:.04em;margin-bottom:1px;}
     table.dt td:empty{display:none;}
+    .rowmore{display:inline-flex;}
+
+    /* The reference photo reads as an image, not as a field: put it where the
+       eye already looks on a card instead of giving it a labelled block of its
+       own, which cost ~110px of every order. */
+    table.dt tr{position:relative;padding-right:74px;}
+    table.dt td[data-l="Photos"]{position:absolute;top:11px;right:13px;width:52px;padding:0;}
+    table.dt td[data-l="Photos"]:before{display:none;}
+  }
+
+  /* ---- Orders table ----
+     Fourteen columns made this table 1,950px wide inside a 940px card, so the
+     customer, the date, the Shopify number and every row action sat off
+     screen, and the product name was squeezed into 80px and ran to eleven
+     lines. Seven columns now fit the card with no sideways scroll. Email and
+     the full address fold behind More; nothing is dropped. Scoped to .ot so
+     the Customers table keeps its own layout. */
+  .wrap:has(#pane-orders.on){max-width:1280px;}
+  .o-id .o-no{font-size:14px;font-weight:700;color:var(--ink);}
+  .o-id .o-shop,.o-id .o-date{font-size:11.5px;color:var(--muted);line-height:1.5;white-space:nowrap;}
+  .o-id .pill{margin-top:4px;}
+  .o-prod{color:var(--ink);line-height:1.42;display:-webkit-box;-webkit-box-orient:vertical;
+    -webkit-line-clamp:3;overflow:hidden;}
+  /* What the customer picked at checkout (size, bracelet, logo) is the build
+     brief, so it reads as content, not as a grey footnote. */
+  .o-opts{font-size:12px;font-weight:650;color:var(--ink);margin-top:3px;line-height:1.4;}
+  .o-notes{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;
+    margin-top:2px;}
+  tr.open .o-prod,tr.open .o-notes{display:block;}
+  .pill.qty{color:var(--accent);background:var(--accent-bg);margin-top:4px;}
+  /* A few hand-logged orders carry a whole sentence in the name field. */
+  .ot .o-strong{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;}
+  .ot tr.open .o-strong{display:block;}
+  .o-more{display:none;margin-top:4px;}
+  tr.open .o-more{display:block;}
+  /* The order a card on Home sent you to. */
+  .ot tr.o-focus{outline:2px solid var(--accent);outline-offset:-2px;}
+  .ot tr.o-focus .rowmore,.ot tr.o-focus .rowedit:not([disabled]),.ot tr.o-focus .rowdel:not([disabled]){opacity:1;}
+  .o-step{margin-bottom:6px;}
+  .o-step:last-child{margin-bottom:0;}
+  .o-step .btn.sm{padding:5px 10px;font-size:12px;}
+  .ot .paycell,.ot .parcelcell{min-width:0;border-color:transparent;background:none;}
+  .ot .paycell:hover,.ot .parcelcell:hover{border-color:var(--border-2);background:var(--card-2);}
+  .ptotal{display:block;font-size:14px;font-weight:700;color:var(--ink);}
+  .ptotal.none{font-size:12.5px;font-weight:500;color:var(--muted);}
+  .pstate{display:block;margin-top:3px;font-size:11.5px;font-weight:650;color:var(--muted);
+    line-height:1.35;}
+  .pstate.good{color:var(--good);}
+  .pstate.warn{color:var(--accent);}
+  .paystatic .pill{margin-top:4px;}
+  .ot .parcel-codes.hint{display:inline;margin:0 0 0 6px;}
+  @media(min-width:900px){
+    table.dt.ot{min-width:0;table-layout:fixed;}
+    table.dt.ot th,table.dt.ot td{padding-left:8px;padding-right:8px;}
+    table.dt.ot td{overflow-wrap:anywhere;}
+    .ot col.c-photo{width:66px;}
+    .ot col.c-order{width:120px;}
+    .ot col.c-cust{width:142px;}
+    .ot col.c-pay{width:142px;}
+    .ot col.c-prog{width:182px;}
+    .ot col.c-act{width:70px;}
+    .o-id .o-no,.o-id .o-shop,.o-id .o-date{display:block;}
+    .ot .paycell,.ot .parcelcell{width:calc(100% + 14px);margin:-5px -7px;padding:5px 7px;}
+    .ot .o-ship{margin-top:8px;}
+    .ot .rowacts{flex-direction:column;align-items:flex-start;gap:1px;}
+    .ot .rowacts button{height:22px;padding:0 5px;}
+    .ot .rowacts .rowdel{width:22px;padding:0;}
+    .ot .rowmore{display:inline-flex;border-color:transparent;background:none;padding:0 7px;
+      font-size:12px;opacity:.45;transition:opacity .12s,color .12s,border-color .12s;}
+    .ot .rowacts .rowmore{padding:0 5px;}
+    .ot tr:hover .rowmore{opacity:1;}
+    .ot .rowmore:hover{color:var(--accent);border-color:var(--accent);}
+  }
+  /* Below 900px the columns no longer fit, so each order becomes a card:
+     two across on a tablet, one on a phone. */
+  @media(max-width:899px){
+    table.dt.ot{min-width:0;display:block;}
+    table.dt.ot colgroup,table.dt.ot thead{display:none;}
+    table.dt.ot tbody,table.dt.ot tr,table.dt.ot td{display:block;width:100%;}
+    table.dt.ot tr{border:1px solid var(--border);border-radius:var(--r-s);
+      padding:11px 74px 11px 13px;margin-bottom:10px;background:var(--bg);position:relative;}
+    table.dt.ot td{border:none;padding:3px 0;}
+    table.dt.ot td:before{content:attr(data-l);display:block;font-size:10.5px;font-weight:650;
+      color:var(--muted);text-transform:uppercase;letter-spacing:.04em;margin-bottom:1px;}
+    table.dt.ot td:empty{display:none;}
+    table.dt.ot td[data-l="Photos"]{position:absolute;top:11px;right:13px;width:52px;padding:0;}
+    table.dt.ot td[data-l="Photos"]:before,
+    table.dt.ot td[data-l="Order"]:before,
+    table.dt.ot td[data-l="Progress"]:before{display:none;}
+    .o-id .o-no{font-size:15px;}
+    .o-id .o-shop{margin-left:7px;}
+    .o-id .o-date{display:block;}
+    .ot .o-step:before{content:attr(data-k);display:inline-block;width:72px;font-size:10.5px;
+      font-weight:650;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;}
+    .ot .o-step .parcelcell{display:inline-block;width:auto;vertical-align:top;}
+    .ot tr:not(.open) .o-ship{display:none;}
+    .ot .paycell{padding:1px 0 3px;}
+    .rowmore{display:inline-flex;}
+    .ot .rowedit,.ot .rowdel{opacity:1;}
+  }
+  @media(min-width:760px) and (max-width:899px){
+    table.dt.ot tbody{display:grid;grid-template-columns:1fr 1fr;gap:10px;align-items:start;}
+    table.dt.ot tr{margin-bottom:0;}
   }
 
   /* what's selling */
@@ -549,6 +697,34 @@ document.querySelectorAll('.tab').forEach(function(t){
       if(t.dataset.p==='bulk')drawBulkSources();
     }
   };
+});
+
+/* Search boxes filter what's already loaded, so results land on the keystroke.
+   The short debounce is only there to keep the redraw smooth as the book grows;
+   Esc clears, the way it does in every other list on this box. */
+var _rc=$('oroute');
+if(_rc)_rc.onclick=function(){routeOnly=!routeOnly;drawOrders();};
+/* Home's "Orders awaiting review" card links here. Landing on a blank New
+   order form was the old behaviour and it was useless — arrive on the Orders
+   tab with the filter already applied. routeOnly itself is seeded from the
+   hash where it is declared, NOT here: this runs above that `var`, so an
+   assignment here is overwritten when the declaration's initialiser finally
+   executes. Opening the tab is all that belongs at this point in the file. */
+if((location.hash||'').toLowerCase()==='#route'){
+  var _rt=document.querySelector('.tab[data-p="orders"]');
+  if(_rt)_rt.click();
+}
+[['osearch',function(v){orderQuery=v;drawOrders();}],
+ ['csearch',function(v){custQuery=v;drawCustomers();}]].forEach(function(pair){
+  var el=$(pair[0]);if(!el)return;
+  var t;
+  el.addEventListener('input',function(){
+    var v=this.value.trim().toLowerCase();
+    clearTimeout(t);t=setTimeout(function(){pair[1](v);},140);
+  });
+  el.addEventListener('keydown',function(e){
+    if(e.key==='Escape'&&this.value){e.stopPropagation();this.value='';clearTimeout(t);pair[1]('');}
+  });
 });
 
 /* ---------------- paste-to-fill ----------------
@@ -896,11 +1072,41 @@ $('save').onclick=async function(){
     toast('Order #'+(d.order_no||d.id)+' saved');
     if((d.warnings||[]).length)showWarnings(d.warnings);
   }catch(e){toast(e.message);}
-  btn.textContent=label;canSave();
+  btn.textContent=label;canSave();canLink();
 };
 document.addEventListener('keydown',function(e){
   if((e.metaKey||e.ctrlKey)&&e.key==='Enter'&&!$('save').disabled)$('save').click();
 });
+
+/* ---------------- customer order link ----------------
+   The DM flow in one tap: the agreed product and price become a one-use page
+   the customer fills in themselves, so nobody retypes an address out of a
+   chat scroll. Product and price are the only requirements; name and address
+   are exactly what the customer will supply. */
+function canLink(){
+  $('mklink').disabled=!($('f-product').value.trim()&&parseFloat($('f-price').value)>0);
+}
+['f-product','f-price'].forEach(function(id){$(id).addEventListener('input',canLink);});
+$('mklink').onclick=async function(){
+  var btn=$('mklink');btn.disabled=true;var label=btn.textContent;btn.textContent='Making link…';
+  try{
+    var d=await jpost('/orders/link/create',{product:$('f-product').value.trim(),
+      price:$('f-price').value,qty:$('f-qty').value||1,source:source});
+    var digits=($('f-phone').value||'').replace(/\D/g,'');
+    if(digits.length===10)digits='91'+digits;
+    var text='Here is your order link for the '+d.product+'. Check the details and add your delivery address: '+d.url;
+    var wa='https://wa.me/'+(digits.length>=12?digits:'')+'?text='+encodeURIComponent(text);
+    $('warn').innerHTML='<div class="okbox">Link ready, one use, valid 7 days, logs under '
+      +esc(d.source)+': <a href="'+d.url+'" target="_blank" rel="noopener">'+esc(d.url)+'</a>'
+      +' &nbsp;<button class="btn" id="cplink" type="button">Copy</button>'
+      +' <a class="btn" href="'+wa+'" target="_blank" rel="noopener">Send on WhatsApp</a></div>';
+    $('cplink').onclick=function(){
+      navigator.clipboard.writeText(d.url).then(function(){toast('Link copied');},
+        function(){toast('Copy failed, use the link text');});
+    };
+  }catch(e){toast(e.message);}
+  btn.textContent=label;canLink();
+};
 
 function reset(){
   ['f-cust','f-phone','f-email','f-address','f-pincode','f-city','f-state',
@@ -927,17 +1133,20 @@ function money(n){return (n===null||n===undefined||n==='')?'':('₹'+Number(n).t
 /* Photos live on our own disk now and stream through a role-checked endpoint,
    so we can show the actual thumbnail instead of a "View" link off to Drive.
    Drive links stay as the fallback for orders logged before that change. */
-function orderPhotoUrl(o,n){
-  return API+'/orders/photo?id='+o.id+'&n='+n+'&v='+encodeURIComponent(o.photo_rev||'none');
+function orderPhotoUrl(o,n,thumb){
+  return API+'/orders/photo?id='+o.id+'&n='+n+'&v='+encodeURIComponent(o.photo_rev||'none')
+    +(thumb?'&t=1':'');
 }
 function photoCell(o){
   var local=[];
   try{local=o.local_photos?JSON.parse(o.local_photos):[];}catch(e){local=[];}
   if(!Array.isArray(local))local=[];
   if(local.length){
+    // The link opens the original in a new tab; the cell itself only ever
+    // needs the thumbnail.
     var src=orderPhotoUrl(o,0);
     return '<a class="thumb" href="'+src+'" target="_blank" rel="noopener">'+
-      '<img src="'+src+'" alt="Order reference" loading="lazy">'+
+      '<img src="'+orderPhotoUrl(o,0,true)+'" alt="Order reference" loading="lazy" decoding="async">'+
       (local.length>1?'<span class="tn">+'+(local.length-1)+'</span>':'')+'</a>';
   }
   var links=[];
@@ -951,6 +1160,28 @@ function specOf(o){
   return ['case_style','dial_colour','dial_style','case_colour','movement','watch_size']
     .map(function(k){return o[k];}).filter(Boolean).join(' · ');
 }
+/* What the customer picked at checkout, then anything typed on the order. */
+function optsOf(o){
+  return [String(o.shopify_options||'').trim(),specOf(o)].filter(Boolean).join(' · ');
+}
+/* Timestamps are stored in UTC and the team works in India, so the raw
+   string read five and a half hours early: an order placed at 2 am showed
+   under the previous day. */
+function whenIST(ts){
+  if(!ts)return '';
+  var s=String(ts).replace(' ','T');
+  var t=Date.parse(/[zZ]$|[+-]\d\d:?\d\d$/.test(s)?s:s+'Z');
+  if(isNaN(t))return when(ts);
+  var d=new Date(t), zone='Asia/Kolkata';
+  var opt={timeZone:zone,day:'numeric',month:'short',hour:'numeric',minute:'2-digit',hour12:true};
+  try{
+    var year=function(x){return x.toLocaleDateString('en-IN',{timeZone:zone,year:'numeric'});};
+    if(year(d)!==year(new Date()))opt.year='numeric';
+    return d.toLocaleString('en-IN',opt);
+  }catch(e){return when(ts);}
+}
+/* The storefront checkout fills a missing surname with a full stop. */
+function cleanName(n){return String(n||'').replace(/\s+\.$/,'').trim();}
 var orderRows={}, CAN_MANAGE_PAYMENTS=false, paymentOpenRevision='';
 var CAN_MANAGE_OUTBOUND=false, CAN_MANAGE_COSTS=false;
 var outboundSummaryCache={}, outboundCacheAt={}, parcelObserver=null;
@@ -1013,10 +1244,21 @@ function orderTotalPaise(o){
   return orderCalculatedTotalPaise(o);
 }
 function paiseMoney(n){return money(Number(n||0)/100);}
+function payTotalHtml(o){
+  var total=orderTotalPaise(o);
+  if(total===null)return '<span class="ptotal none">No price set</span>';
+  return '<span class="ptotal">'+esc(paiseMoney(total))+'</span>';
+}
+/* One line says where the money stands. For a storefront order the paid and
+   balance figures are Shopify's own, and say so: Shopify does not know about
+   an advance taken on a separate payment link, or cash collected by the
+   courier, until someone records it. */
 function paymentCell(o){
+  var totalHtml=payTotalHtml(o);
   if(!CAN_MANAGE_PAYMENTS){
-    if(o.customer_payment_recorded)return '<span class="pill partpaid">Payment recorded</span>';
-    return '<span class="pill '+paymentClass(o)+'">'+esc(paymentLabel(o))+'</span>';
+    return '<div class="paystatic">'+totalHtml+(o.customer_payment_recorded
+      ?'<span class="pill partpaid">Payment recorded</span>'
+      :'<span class="pill '+paymentClass(o)+'">'+esc(paymentLabel(o))+'</span>')+'</div>';
   }
   var advance=receiptPaise(o,'advance'), balance=receiptPaise(o,'balance');
   var received=advance+balance, total=orderTotalPaise(o);
@@ -1028,19 +1270,33 @@ function paymentCell(o){
   });
   var isShopify=!!o.shopify_order_id;
   var checkout=isShopify?String(o.financial_status||'').toLowerCase():'';
-  var main=received?paiseMoney(received)+' received':(checkout==='paid'?'Shopify paid':'Add payment');
-  var meta='';
-  if(over)meta='<span class="pover">'+paiseMoney(over)+' overpaid</span>';
-  else if(isShopify&&checkout!=='paid'&&!received)meta='No local allocation recorded';
-  else if(due!==null)meta='<span class="pdue">'+paiseMoney(due)+
-    (isShopify?' unallocated':' due')+'</span>';
-  else meta='Order total not set';
-  if(accounts.length)meta+=' · '+esc(accounts.join(' + '));
-  else if(checkout==='paid')meta+=' · account not assigned';
-  return '<button type="button" class="paycell'+(!accounts.length&&checkout==='paid'?' unassigned':'')+
-    '" data-pay="'+o.id+'"><span class="pamt">'+main+'</span><span class="pmeta">'+meta+'</span>'+
-    (isShopify&&checkout?'<span class="pay-status '+paymentClass(o)+'">Shopify '+
-      esc(paymentLabel(o))+'</span>':'')+'</button>';
+  var collected=(o.shopify_collected_paise===null||o.shopify_collected_paise===undefined)
+    ?null:Number(o.shopify_collected_paise);
+  var state='', tone='', meta='';
+  if(received){
+    state=paiseMoney(received)+' received';tone=(due||over)?'warn':'good';
+    if(over)meta='<span class="pover">'+paiseMoney(over)+' overpaid</span>';
+    else if(due)meta='<span class="pdue">'+paiseMoney(due)+
+      (checkout==='paid'?' not recorded yet':' due')+'</span>';
+  }else if(isShopify){
+    var rest=(collected===null||total===null)?0:Math.max(total-collected,0);
+    if(checkout==='paid'&&!rest){state='Paid on Shopify';tone='good';}
+    else if(checkout==='paid'){
+      state=paiseMoney(collected)+' paid on Shopify';tone='warn';
+      meta='<span class="pdue">'+paiseMoney(rest)+' not recorded yet</span>';
+    }else if(checkout==='partially_paid'){
+      state=collected===null?'Part paid on Shopify':paiseMoney(collected)+' paid on Shopify';tone='warn';
+      if(rest)meta='<span class="pdue">'+paiseMoney(rest)+' balance on Shopify</span>';
+    }else if(checkout==='pending'){state='Unpaid on Shopify';tone='warn';}
+    else state=checkout?paymentLabel(o)+' on Shopify':'No payment recorded';
+  }else if(due){state=paiseMoney(due)+' due';tone='warn';meta='Add payment';}
+  else if(due===0)state='Nothing due';
+  else meta='Add payment';
+  if(accounts.length)meta+=(meta?' · ':'')+esc(accounts.join(' + '));
+  else if(checkout==='paid')meta+=(meta?' · ':'')+'account not set';
+  return '<button type="button" class="paycell" data-pay="'+o.id+'">'+totalHtml+
+    (state?'<span class="pstate '+tone+'">'+state+'</span>':'')+
+    (meta?'<span class="pmeta">'+meta+'</span>':'')+'</button>';
 }
 function editVal(id,v){$(id).value=(v===null||v===undefined)?'':v;}
 function activePhotoOrderId(){return +(editPhotoContext==='manager'?$('pm-id').value:$('e-id').value);}
@@ -1383,7 +1639,7 @@ function shippingCellInner(summary){
   if(summary.tracked===false&&!count){
     return '<span class="parcel-badge">Not tracked</span><span class="parcel-codes">Not tracked before shipping launch</span>';
   }
-  if(!count)return '<span class="parcel-badge">No parcels</span><span class="parcel-codes">Create customer shipment</span>';
+  if(!count)return '<span class="parcel-badge">No parcel</span><span class="parcel-codes hint">Add shipment</span>';
   var live=statuses.some(function(s){return ['draft','cancelled','delivered'].indexOf(s)<0;});
   return '<span class="parcel-badge '+(count>1?'multi':(live?'live':''))+'">'+count+' parcel'+(count===1?'':'s')+'</span>'+
     '<span class="parcel-codes">'+esc(codes.length?codes.join(' · '):'Parcel details')+'</span>'+
@@ -1903,56 +2159,177 @@ async function refreshShippingAndOrders(message,excludedPrefixes){
 }
 function stClass(s){return String(s||'').replace(/[^a-z]/gi,'');}
 var ordersLoading=false, ordersReloadQueued=false;
+/* ---------------- live search over the loaded orders ----------------
+   One rule, so it stays predictable: every word you type has to turn up
+   somewhere in the order. Everything the row shows is flattened into a
+   single string — number, customer, phone, email, address, product, spec,
+   notes, source, parcel codes — so half a name, a pincode or the tail of a
+   tracking number all reach the same order. That string is kept twice, the
+   second time with punctuation squeezed out, which is what makes
+   "98765 43210" and "9876543210" the same search. */
+var ALL_ORDERS=[], ORDER_CAP=0, orderQuery='',
+    routeOnly=(location.hash||'').toLowerCase()==='#route';
+/* "Needs routing" = logged, still pending, never sent to the supplier, and not
+   a stock build — i.e. nobody has decided yet whether we build it in-house or
+   hand it over. Nothing in a date-sorted table distinguishes one of these from
+   an order taken this morning, which is how four of them reached 23-42 days
+   old before anyone noticed. */
+function needsRouting(o){
+  return String(o.status||'')==='pending'&&!Number(o.supplier_visible)&&!Number(o.is_stock)&&!CHINA[o.id];
+}
+/* Orders that sit on a China order: {order id: {code,status}}. An order goes
+   to one maker, so a row listed here shows its China order instead of the
+   Hannan button, and the server refuses the Hannan route for it as well. */
+var CHINA={};
+async function sendToChina(id){
+  var d=await api('/china/list');
+  var draft=(d.orders||[]).filter(function(o){return o.status==='draft';})[0], r, code;
+  if(draft){r=await jpost('/china/line/add',{id:draft.id,order_ids:[id]});code=draft.code;}
+  else{r=await jpost('/china/create',{order_ids:[id]});code='CN-'+('000'+r.id).slice(-4);}
+  if(r.skipped&&r.skipped.length)throw new Error(r.skipped[0]);
+  return code;
+}
+function daysOld(ts){
+  if(!ts)return 0;
+  var t=Date.parse(String(ts).replace(' ','T'));
+  return isNaN(t)?0:Math.max(0,Math.floor((Date.now()-t)/86400000));
+}
+function routeFlag(o){
+  if(!needsRouting(o))return '';
+  var d=daysOld(o.received_at);
+  return '<div><span class="pill unrouted'+(d>=7?' late':'')+'">not routed'+
+    (d?' \u00b7 '+d+'d':'')+'</span></div>';
+}
+function hayOf(obj,parts){
+  if(obj.__hay!=null)return obj.__hay;
+  var hay=parts.filter(Boolean).join(' ').toLowerCase();
+  obj.__hay=hay+' '+hay.replace(/[^a-z0-9]+/g,'');
+  return obj.__hay;
+}
+function hayHas(hay,q){
+  return q.split(/\s+/).every(function(w){return hay.indexOf(w)>=0;});
+}
+function matchesOrder(o){
+  if(routeOnly&&!needsRouting(o))return false;
+  return !orderQuery||hayHas(hayOf(o,['#'+orderNo(o),o.ref_code,o.customer_name,
+    o.customer_phone,o.customer_email,o.address,o.city,o.state,o.pincode,o.product,
+    optsOf(o),o.notes,o.source,o.shopify_name,o.shopify_order_id?'website':'',
+    stLabel(o.status),(o.parcel_codes||[]).join(' ')]),orderQuery);
+}
+/* "7 of 68" while filtering, "68 orders" when not. The cap is only ever
+   mentioned when it actually bit — search can't reach past what loaded. */
+function setCount(el,shown,total,cap,noun){
+  if(!el)return;
+  el.textContent=!total?''
+    :(shown===total?total+' '+noun+(total===1?'':'s'):shown+' of '+total)
+     +(cap?' · latest '+cap+' only':'');
+}
+/* A Home order card links here as #order-<id>. Open that card, mark it, and
+   put its action buttons (Edit among them) on screen, above the bottom bar. */
+var FOCUS_ID=0;
+function focusOrder(id){
+  var tr=$('list').querySelector('tr[data-oid="'+id+'"]');
+  if(!tr){toast('That order is not in this list');return;}
+  FOCUS_ID=id;
+  tr.classList.add('o-focus');
+  var more=tr.querySelector('[data-more]');
+  if(more&&!tr.classList.contains('open'))more.click();
+  window.scrollTo(0,Math.max(0,tr.getBoundingClientRect().top+window.pageYOffset-12));
+  var acts=tr.querySelector('.rowacts'), nav=document.querySelector('.appnav');
+  if(!acts)return;
+  var floor=window.innerHeight, nr=nav?nav.getBoundingClientRect():null;
+  if(nr&&getComputedStyle(nav).position==='fixed'&&nr.top>floor/2)floor=nr.top;
+  var over=acts.getBoundingClientRect().bottom+12-floor;
+  if(over>0)window.scrollBy(0,over);
+}
 async function loadOrders(){
   if(ordersLoading){ordersReloadQueued=true;return;}
   ordersLoading=true;
   try{
     var d=await api('/orders/list');
+    try{CHINA=(await api('/china/routed')).routed||{};}catch(eChina){CHINA={};}
     if(d.sheet_url){var a=$('sheet-link');a.href=d.sheet_url;a.style.display='';}
     CAN_MANAGE_PAYMENTS=!!d.can_manage_payments;
-    var rows=d.orders||[];
-    orderRows={};rows.forEach(function(o){orderRows[o.id]=o;});
-    if(!rows.length){$('list').innerHTML='<div class="empty">No orders yet — the first one you save shows up here.</div>';return;}
-    $('list').innerHTML='<table class="dt"><thead><tr>'+
-      '<th>#</th><th>Product</th><th>Status</th><th>Photos</th>'+
-      '<th>Qty</th><th>Price</th><th>Payment</th><th>Build supplier</th><th>Outbound shipping</th>'+
-      '<th>Customer</th><th>Ship to</th><th>Source</th><th>Logged</th><th></th></tr></thead><tbody>'+
+    ALL_ORDERS=d.orders||[];
+    ORDER_CAP=(d.limit&&ALL_ORDERS.length>=d.limit)?d.limit:0;
+    orderRows={};ALL_ORDERS.forEach(function(o){orderRows[o.id]=o;});
+    drawOrders();
+  }catch(e){$('list').innerHTML='<div class="empty">'+esc(e.message)+'</div>';}
+  finally{
+    ordersLoading=false;
+    if(ordersReloadQueued){ordersReloadQueued=false;loadOrders();}
+  }
+}
+/* Redrawing reads orderQuery, so a background refresh keeps the filter the
+   person is looking at instead of dumping them back to the whole list. */
+function drawOrders(){
+    var rows=ALL_ORDERS.filter(matchesOrder);
+    /* The list redraws every 30 seconds. A card someone opened stays open
+       through that, or the order they are reading would shut by itself. */
+    var wasOpen={};
+    $('list').querySelectorAll('tr.open[data-oid]').forEach(function(r){wasOpen[r.dataset.oid]=1;});
+    setCount($('ocount'),rows.length,ALL_ORDERS.length,ORDER_CAP,'order');
+    var unrouted=ALL_ORDERS.filter(needsRouting), chip=$('oroute');
+    if(chip){
+      chip.hidden=!unrouted.length&&!routeOnly;
+      var oldest=unrouted.reduce(function(m,o){return Math.max(m,daysOld(o.received_at));},0);
+      chip.textContent='Needs routing \u00b7 '+unrouted.length+(oldest?' \u00b7 oldest '+oldest+'d':'');
+      chip.setAttribute('aria-pressed',routeOnly?'true':'false');
+    }
+    if(!ALL_ORDERS.length){$('list').innerHTML='<div class="empty">No orders yet — the first one you save shows up here.</div>';return;}
+    if(!rows.length){$('list').innerHTML='<div class="empty">No order matches “'+esc(orderQuery)+'” — try a shorter piece of the name, or the phone number.</div>';return;}
+    $('list').innerHTML='<table class="dt ot"><colgroup><col class="c-photo"><col class="c-order"><col>'+
+      '<col class="c-cust"><col class="c-pay"><col class="c-prog"><col class="c-act"></colgroup><thead><tr>'+
+      '<th></th><th>Order</th><th>Product</th><th>Customer</th><th>Payment</th><th>Progress</th>'+
+      '<th></th></tr></thead><tbody>'+
       rows.map(function(o){
-        var st=String(o.status||'pending'), spec=specOf(o), sent=!!Number(o.supplier_visible);
+        var st=String(o.status||'pending'), spec=optsOf(o), sent=!!Number(o.supplier_visible);
         var cancelled=st==='cancelled', effectiveSent=sent&&!cancelled;
         var canRemove=effectiveSent&&st==='pending'&&!o.shipment_id&&!o.bill_id;
         var editLocked=isEditLocked(o);   // same paid-unless-website rule the server applies to both edit and delete
         var receiptLocked=hasCustomerReceipts(o)&&!o.shopify_order_id;
-        return '<tr'+(o.shopify_order_id?' data-shopify="1"':'')+'>'+
-          '<td data-l="Order" class="o-num">#'+orderNo(o)+
-            (o.ref_code?'<div class="o-sub">was '+esc(o.ref_code)+'</div>':'')+'</td>'+
-          '<td data-l="Product">'+esc(o.product||'')+
-            (spec?'<div class="o-sub">'+esc(spec)+'</div>':'')+
-            (o.notes?'<div class="o-sub">'+esc(o.notes)+'</div>':'')+'</td>'+
-          '<td data-l="Status"><select class="pill-select '+stClass(st)+'" aria-label="Status for order '+esc(orderNo(o))+'" data-id="'+o.id+'" data-was="'+esc(st)+'">'+
-            STATUSES_LIST.map(function(s){return '<option value="'+esc(s)+'"'+(s===st?' selected':'')+'>'+esc(stLabel(s))+'</option>';}).join('')+
-            '</select></td>'+
+        var qty=Number(o.quantity||1), place=[o.city,o.pincode].filter(Boolean).join(' ');
+        var street=[String(o.address||'').replace(/[\s,]+$/,''),o.state].filter(Boolean).join(', ');
+        var isOpen=!!wasOpen[o.id], isFocus=FOCUS_ID===o.id;
+        return '<tr data-oid="'+o.id+'"'+(o.shopify_order_id?' data-shopify="1"':'')+
+          (isOpen||isFocus?' class="'+(isOpen?'open':'')+(isFocus?' o-focus':'')+'"':'')+'>'+
           '<td data-l="Photos">'+photoCell(o)+'</td>'+
-          '<td data-l="Qty" class="o-num">'+(o.quantity||1)+'</td>'+
-          '<td data-l="Price" class="o-num">'+esc(money(o.price_inr))+'</td>'+
+          '<td data-l="Order" class="o-id"><span class="o-no">#'+orderNo(o)+'</span>'+
+            (o.shopify_name?'<span class="o-shop" title="Shopify order number">Shopify '+esc(o.shopify_name)+'</span>':'')+
+            '<span class="o-date" title="'+esc(when(o.received_at))+' UTC">'+esc(whenIST(o.received_at))+'</span>'+
+            (o.ref_code?'<div class="o-sub">was '+esc(o.ref_code)+'</div>':'')+
+            (o.source&&!o.shopify_name?'<div><span class="pill">'+esc(o.source)+'</span></div>':'')+
+            (o.from_chat?'<div><span class="pill chat'+(o.from_chat.by==='name'?' guess':'')+'" title="'+
+              esc((o.from_chat.by==='name'?'Matched to an Instagram chat by name':'Matched to an Instagram chat by phone')+
+              (o.from_chat.ig?' (@'+o.from_chat.ig+')':''))+'">From chat'+(o.from_chat.by==='name'?'?':'')+'</span></div>':'')+
+            routeFlag(o)+'</td>'+
+          '<td data-l="Product"><div class="o-prod">'+esc(o.product||'')+'</div>'+
+            (qty>1?'<span class="pill qty">Qty '+qty+'</span>':'')+
+            (spec?'<div class="o-opts">'+esc(spec)+'</div>':'')+
+            (o.notes?'<div class="o-sub o-notes">'+esc(o.notes)+'</div>':'')+'</td>'+
+          '<td data-l="Customer"><div class="o-strong">'+esc(cleanName(o.customer_name))+
+            (o.is_stock?' <span class="pill stock">stock</span>':'')+'</div>'+
+            (o.customer_phone?'<div class="o-sub">'+esc(o.customer_phone)+'</div>':'')+
+            (place?'<div class="o-sub">'+esc(place)+'</div>':'')+
+            (o.customer_email||street?'<div class="o-sub o-more">'+esc(o.customer_email||'')+
+              (o.customer_email&&street?'<br>':'')+esc(street)+'</div>':'')+'</td>'+
           '<td data-l="Payment">'+paymentCell(o)+'</td>'+
-          '<td data-l="Supplier"><button class="btn sm supplier-toggle'+(effectiveSent?' sent':'')+
+          '<td data-l="Progress">'+
+            '<div class="o-step" data-k="Status"><select class="pill-select '+stClass(st)+'" aria-label="Status for order '+esc(orderNo(o))+'" data-id="'+o.id+'" data-was="'+esc(st)+'">'+
+            STATUSES_LIST.map(function(s){return '<option value="'+esc(s)+'"'+(s===st?' selected':'')+'>'+esc(stLabel(s))+'</option>';}).join('')+
+            '</select></div>'+
+            '<div class="o-step" data-k="Supplier">'+(CHINA[o.id]&&!sent
+            ?'<a class="btn sm supplier-toggle sent" href="/ops/china.html#'+esc(CHINA[o.id].code)+'" title="Open the China order">China '+esc(CHINA[o.id].code)+'</a>'
+            :'<button class="btn sm supplier-toggle'+(effectiveSent?' sent':'')+
             '" data-supplier="'+o.id+'" data-on="'+(sent?'1':'0')+'"'+
             (cancelled?' disabled title="Cancelled orders stay out of the supplier queue"':
              (sent&&!canRemove?' disabled title="Already in progress, shipped, or billed"':''))+'>'+
-            (cancelled?'Not sent':(sent?'With supplier':'Send to supplier'))+'</button></td>'+
-          '<td data-l="Outbound shipping">'+shippingCell(o)+'</td>'+
-          '<td data-l="Customer"><div class="o-strong">'+esc(o.customer_name||'')+
-            (o.is_stock?' <span class="pill stock">stock</span>':'')+'</div>'+
-            (o.customer_phone?'<div class="o-sub">'+esc(o.customer_phone)+'</div>':'')+
-            (o.customer_email?'<div class="o-sub">'+esc(o.customer_email)+'</div>':'')+'</td>'+
-          '<td data-l="Ship to"><div class="o-sub">'+esc(o.address||'')+
-            (o.city?'<br>'+esc(o.city):'')+(o.state?', '+esc(o.state):'')+
-            (o.pincode?' '+esc(o.pincode):'')+'</div></td>'+
-          '<td data-l="Source">'+(o.source?'<span class="pill">'+esc(o.source)+'</span>':'')+
-            (o.shopify_name?'<div class="o-sub">'+esc(o.shopify_name)+'</div>':'')+'</td>'+
-          '<td data-l="Logged" class="o-when">'+esc(when(o.received_at))+'</td>'+
+            (cancelled?'Not sent':(sent?'With Hannan':'Send to Hannan'))+'</button>'+
+            (!sent&&!cancelled&&st==='pending'?' <button class="btn sm china-send" data-china="'+o.id+'" title="Add this order to a China order">Send to China</button>':''))+'</div>'+
+            '<div class="o-step o-ship" data-k="Shipping">'+shippingCell(o)+'</div></td>'+
           '<td data-l="Actions"><div class="rowacts">'+
+            '<button class="rowmore" data-more="'+o.id+'" aria-expanded="'+(isOpen?'true':'false')+'">'+
+              (isOpen?'Less':'More')+'</button>'+
             '<button class="rowedit" data-photo-manage="'+o.id+'" title="Manage order images">Images</button>'+
             '<button class="rowedit" data-edit="'+o.id+'"'+
               (editLocked?' disabled title="Paid orders are locked"':' title="Edit order #'+orderNo(o)+'"')+
@@ -1967,6 +2344,13 @@ async function loadOrders(){
       }).join('')+'</tbody></table>';
     $('list').querySelectorAll('.rowedit').forEach(function(b){
       if(b.dataset.edit)b.onclick=function(){if(!b.disabled)openOrderEdit(+b.dataset.edit);};
+    });
+    $('list').querySelectorAll('[data-more]').forEach(function(b){
+      b.onclick=function(){
+        var open=b.closest('tr').classList.toggle('open');
+        b.textContent=open?'Less':'More';
+        b.setAttribute('aria-expanded',open?'true':'false');
+      };
     });
     $('list').querySelectorAll('[data-photo-manage]').forEach(function(b){
       b.onclick=function(){openPhotoManager(+b.dataset.photoManage);};
@@ -2045,31 +2429,48 @@ async function loadOrders(){
         sel.disabled=false;
       };
     });
-    $('list').querySelectorAll('.supplier-toggle').forEach(function(b){
+    $('list').querySelectorAll('.china-send').forEach(function(b){
       b.onclick=async function(){
-        var id=+b.dataset.supplier, sent=b.dataset.on==='1', next=sent?0:1;
-        if(sent&&!confirm('Remove this pending order from the supplier queue?'))return;
         b.disabled=true;
         try{
-          await jpost('/orders/update',{id:id,supplier_visible:next});
-          toast(next?'Order sent to supplier':'Order removed from supplier');
+          var code=await sendToChina(+b.dataset.china);
+          toast('Added to China order '+code+'. Open it to fill in the details and send.');
           await loadOrders();
         }catch(e){b.disabled=false;toast(e.message);}
       };
     });
-  }catch(e){$('list').innerHTML='<div class="empty">'+esc(e.message)+'</div>';}
-  finally{
-    ordersLoading=false;
-    if(ordersReloadQueued){ordersReloadQueued=false;loadOrders();}
-  }
+    $('list').querySelectorAll('button.supplier-toggle').forEach(function(b){
+      b.onclick=async function(){
+        var id=+b.dataset.supplier, sent=b.dataset.on==='1', next=sent?0:1;
+        if(sent&&!confirm('Take this pending order back from Hannan?'))return;
+        b.disabled=true;
+        try{
+          await jpost('/orders/update',{id:id,supplier_visible:next});
+          toast(next?'Order sent to Hannan':'Order taken back from Hannan');
+          await loadOrders();
+        }catch(e){b.disabled=false;toast(e.message);}
+      };
+    });
 }
 
 /* ---------------- customers ---------------- */
+var ALL_CUSTOMERS=[], custQuery='';
+function matchesCust(c){
+  return !custQuery||hayHas(hayOf(c,[c.name,c.phone,c.email,c.city,c.state,
+    c.pincode,c.tags]),custQuery);
+}
 async function loadCustomers(){
   try{
     var d=await api('/customers/list');
-    var rows=d.customers||[];
-    if(!rows.length){$('clist').innerHTML='<div class="empty">No customers yet — they build up as you log orders.</div>';return;}
+    ALL_CUSTOMERS=d.customers||[];
+    drawCustomers();
+  }catch(e){$('clist').innerHTML='<div class="empty">'+esc(e.message)+'</div>';}
+}
+function drawCustomers(){
+    var rows=ALL_CUSTOMERS.filter(matchesCust);
+    setCount($('ccount'),rows.length,ALL_CUSTOMERS.length,0,'customer');
+    if(!ALL_CUSTOMERS.length){$('clist').innerHTML='<div class="empty">No customers yet — they build up as you log orders.</div>';return;}
+    if(!rows.length){$('clist').innerHTML='<div class="empty">No customer matches “'+esc(custQuery)+'”.</div>';return;}
     $('clist').innerHTML='<table class="dt"><thead><tr>'+
       '<th>Customer</th><th>Where</th><th>Orders</th><th>Spent</th><th>Avg</th>'+
       '<th>First</th><th>Last</th><th>Tags</th></tr></thead><tbody>'+
@@ -2090,7 +2491,6 @@ async function loadCustomers(){
           }).join(''):'')+'</td>'+
         '</tr>';
       }).join('')+'</tbody></table>';
-  }catch(e){$('clist').innerHTML='<div class="empty">'+esc(e.message)+'</div>';}
 }
 
 /* ---------------- what's selling ---------------- */
@@ -2442,6 +2842,27 @@ function refreshOrdersIfVisible(){
 }
 document.addEventListener('visibilitychange',refreshOrdersIfVisible);
 setInterval(refreshOrdersIfVisible,30000);
+/* The Orders list is what this page opens on, so it loads on arrival and not
+   on the first tab click. A link can still ask for another tab by name:
+   #new opens the blank form, which is where every "Log an order" link points.
+   Intake has no tabs, so none of this runs there. */
+var _nb=$('onew');
+if(_nb)_nb.onclick=function(){
+  var t=document.querySelector('.tab[data-p="new"]');
+  if(t){t.click();window.scrollTo(0,0);}
+};
+(function(){
+  var h=(location.hash||'').toLowerCase().slice(1);
+  var t=/^(new|bulk|customers|selling)$/.test(h)
+    ?document.querySelector('.tab[data-p="'+h+'"]'):null;
+  if(t){t.click();return;}
+  if(document.querySelector('.tab.on[data-p="orders"]')&&!loaded.orders){
+    /* #order-<id> is what an order card on Home links to. */
+    var m=/^order-([0-9]+)$/.exec(h);
+    loaded.orders=1;
+    loadOrders().then(function(){if(m)focusOrder(+m[1]);});
+  }
+})();
 """
 
 
@@ -2451,9 +2872,9 @@ def build():
         f'<option value="{k}">{STAGE_LABELS.get(k, k)}</option>' for k in STATUSES)
     header = hub_header("orders")
     tabs = """<div class="tabs">
-      <button class="tab on" data-p="new">New order</button>
+      <button class="tab on" data-p="orders">Orders</button>
+      <button class="tab" data-p="new">New order</button>
       <button class="tab" data-p="bulk">Bulk add</button>
-      <button class="tab" data-p="orders">Orders</button>
       <button class="tab" data-p="customers">Customers</button>
       <button class="tab" data-p="selling">What's selling</button>
     </div>"""
@@ -2467,13 +2888,13 @@ def build():
   {header}
   <main>
     <div class="page-head">
-      <h1 class="page-title">Order form</h1>
+      <h1 class="page-title">Orders</h1>
       <p class="page-sub">Every order lands here first. Review it, then send only the orders that need building to the supplier.</p>
     </div>
 
     {tabs}
 
-    <section class="pane on" id="pane-new">
+    <section class="pane" id="pane-new">
       <div class="of-card pastecard">
         <div class="paste-head">
           <svg viewBox="0 0 24 24"><rect x="8" y="3" width="8" height="4" rx="1"/><path d="M16 5h2a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2"/><path d="M9 13h6M9 17h4"/></svg>
@@ -2544,7 +2965,10 @@ def build():
           <textarea id="f-notes" class="pin" placeholder="Sizing, deadline, anything to remember…"></textarea></div>
 
         <button class="btn primary" id="save" disabled>Save order</button>
-        <div class="savehint">or press <span class="kbd">&#8984;</span> + <span class="kbd">Enter</span></div>
+        <button class="btn" id="mklink" disabled>Customer link</button>
+        <div class="savehint">or press <span class="kbd">&#8984;</span> + <span class="kbd">Enter</span>
+          &nbsp;&middot;&nbsp; Customer link sends a one-use page where the buyer
+          fills their own address and the order logs itself</div>
       </div>
     </section>
 
@@ -2571,10 +2995,17 @@ def build():
       </div>
     </section>
 
-    <section class="pane" id="pane-orders">
+    <section class="pane on" id="pane-orders">
       <div class="of-card">
         <div class="sec-head"><h2>Recent orders</h2><span class="sp"></span>
+          <button class="newbtn" id="onew" type="button">+ New order</button>
+          <span class="brk"></span>
+          <button class="routechip" id="oroute" hidden aria-pressed="false"></button>
+          <span class="tcount" id="ocount"></span>
           <a id="sheet-link" href="#" target="_blank" rel="noopener" style="display:none">Open the sheet &#8599;</a></div>
+        <input id="osearch" class="tsearch" type="search" autocomplete="off" spellcheck="false"
+               placeholder="Search name, phone, city, product, order #" aria-label="Search orders"
+               aria-controls="list">
         <div class="tbl-wrap"><div id="list"><div class="empty">Loading…</div></div></div>
       </div>
     </section>
@@ -2582,7 +3013,11 @@ def build():
     <section class="pane" id="pane-customers">
       <div class="of-card">
         <div class="sec-head"><h2>Customers</h2><span class="sp"></span>
+          <span class="tcount" id="ccount"></span>
           <span class="o-sub">Built from your orders &middot; repeat and VIP tag themselves</span></div>
+        <input id="csearch" class="tsearch" type="search" autocomplete="off" spellcheck="false"
+               placeholder="Search name, phone, email, city, tag" aria-label="Search customers"
+               aria-controls="clist">
         <div class="tbl-wrap"><div id="clist"><div class="empty">Loading…</div></div></div>
       </div>
     </section>
@@ -2841,9 +3276,23 @@ def build():
     intake_doc = doc.replace(
         "<body>", '<body class="intake" data-no-assist>', 1)
     intake_doc = intake_doc.replace(header, intake_header, 1).replace(tabs, "", 1)
+    # The staff page opens on the Orders list. Intake has no tabs and no list:
+    # the form is the only thing that role may see, so it has to be the pane
+    # that is showing. If the markup ever stops matching, fail the build
+    # rather than publish an intake page that opens on an empty order list.
+    for shown, hidden in (('<section class="pane on" id="pane-orders">',
+                           '<section class="pane" id="pane-orders">'),
+                          ('<section class="pane" id="pane-new">',
+                           '<section class="pane on" id="pane-new">')):
+        if intake_doc.count(shown) != 1:
+            raise RuntimeError("order form markup changed; intake page not rebuilt")
+        intake_doc = intake_doc.replace(shown, hidden, 1)
     intake_doc = intake_doc.replace(
         "Every order lands here first. Review it, then send only the orders that need building to the supplier.",
         "Log a new order. Existing orders and business totals stay private.", 1)
+    # Intake is only ever the form, so it keeps the form's name.
+    intake_doc = intake_doc.replace(
+        '<h1 class="page-title">Orders</h1>', '<h1 class="page-title">Order form</h1>', 1)
 
     outputs = ((OUT, doc), ("/var/www/intake/index.html", intake_doc))
     for out, body in outputs:

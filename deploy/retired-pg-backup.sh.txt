@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Daily backup: Postgres + Hermes knowledge. Local 14d + offsite to Google Drive.
+# Installed 2026-07-21.
+set -euo pipefail
+DATE=$(date +%F)
+mkdir -p /root/backups
+# 1. Postgres (all DBs), only when the cluster is actually up. It has been down
+#    since this was installed and nothing on the box speaks to postgres, so the
+#    unguarded dump failed every night and left a 20-byte pg-DATE.sql.gz.tmp
+#    behind — 14 of them by Aug 9, none ever cleaned because step 3 only matched
+#    the finished .sql.gz. Guarded rather than deleted so it starts working on
+#    its own the day the cluster comes up.
+if pg_isready -q 2>/dev/null; then
+  OUT=/root/backups/pg-${DATE}.sql.gz
+  sudo -u postgres pg_dumpall | gzip > "$OUT.tmp" && mv "$OUT.tmp" "$OUT"
+fi
+# 2. Hermes knowledge (SOUL + memories + config; NOT auth/secrets)
+tar czf /root/backups/hermes-${DATE}.tar.gz \
+  -C /root/.hermes SOUL.md memories config.yaml 2>/dev/null || true
+# 3. Prune local >14d. The .tmp sweep catches half-written dumps from a run that
+#    died mid-pipe; without it they accumulate forever, as they did until Aug 9.
+#    labs-os-*.tar.gz is not touched here — backup.py owns that window.
+find /root/backups -name 'pg-*.sql.gz'     -mtime +14 -delete
+find /root/backups -name 'hermes-*.tar.gz' -mtime +14 -delete
+find /root/backups -name '*.tmp'           -mtime +1  -delete
+# 4. Offsite to Drive (mirrors the 14-day local window)
+rclone sync /root/backups timelabs:TimelabsBackups \
+  --transfers 2 --retries 3 2>>/root/backups/rclone.log

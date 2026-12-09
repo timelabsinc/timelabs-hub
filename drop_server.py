@@ -323,7 +323,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/gdrive/status":
             self._gdrive_status()
         elif path == "/gdrive/connect":
-            self._gdrive_connect()
+            self._gdrive_connect(params.get("purpose", ""))
         elif path == "/gdrive/callback":
             self._gdrive_callback(params)
         elif path == "/gdrive/list":
@@ -849,20 +849,29 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return google_token_store.access_token("[gdrive]")
 
     @staticmethod
-    def _write_gdrive_token(tok):
+    def _write_gdrive_token(tok, slot=None):
         import google_token_store
-        google_token_store.write_token(tok)
+        google_token_store.write_token(tok, slot=slot)
 
     def _gdrive_status(self):
         cid, _ = self._gclient()
         self._json(200, {"configured": bool(cid),
                          "connected": self._gdrive_access() is not None})
 
-    def _gdrive_connect(self):
+    def _gdrive_connect(self, purpose=""):
+        """Start an OAuth run. ``purpose=meetings`` stores the result in the
+        meetings slot instead of the shared credential, so a second Google
+        account can be connected without disturbing the first.
+
+        Same client and same redirect URI deliberately: the purpose rides on
+        the state record, so this needs no new redirect registered in the
+        Google Cloud console.
+        """
         cid, _ = self._gclient()
         if not cid:
             self._json(500, {"error": "oauth client not configured on server"})
             return
+        slot = "meetings" if purpose == "meetings" else None
         state = secrets.token_urlsafe(32)
         now = time.time()
         with _gdrive_states_lock:
@@ -871,6 +880,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     _gdrive_states.pop(old, None)
             _gdrive_states[state] = {
                 "email": self._user(), "expires": now + GDRIVE_STATE_TTL,
+                "slot": slot,
             }
         url = "https://accounts.google.com/o/oauth2/v2/auth?" + urllib.parse.urlencode({
             "client_id": cid,
@@ -878,9 +888,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "response_type": "code",
             # spreadsheets added 2026-07-22 for the Order form's sheet mirror —
             # tokens minted before that predate it, hence the reconnect prompt.
+            # gmail.readonly + calendar.readonly added 2026-08-16 for meeting
+            # intake: tl;dv posts its notes by email, and the calendar is the
+            # only place that knows a meeting happened at all, so it is the
+            # baseline for detecting a call nobody recorded. Both are the
+            # read-only variants deliberately — this server has no reason to
+            # ever send mail or write an event, and the owner's inbox was the
+            # entry point in the 2026-08-03 incident.
             "scope": ("https://www.googleapis.com/auth/drive.readonly "
                       "https://www.googleapis.com/auth/drive.file "
-                      "https://www.googleapis.com/auth/spreadsheets"),
+                      "https://www.googleapis.com/auth/spreadsheets "
+                      "https://www.googleapis.com/auth/gmail.readonly "
+                      "https://www.googleapis.com/auth/calendar.readonly"),
             "access_type": "offline",
             "prompt": "consent",
             "state": state,
@@ -917,10 +936,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._html(400, f"<h2>Drive connect failed</h2><p>{detail}</p>")
             return
         tok["exp"] = time.time() + tok.get("expires_in", 3500)
-        self._write_gdrive_token(tok)
-        print(f"[gdrive] connected by {self._user()}", flush=True)
+        slot = state_record.get("slot")
+        self._write_gdrive_token(tok, slot)
+        print(f"[gdrive] connected by {self._user()}"
+              f"{' into slot ' + slot if slot else ''}", flush=True)
         self.send_response(302)
-        self.send_header("Location", "/drop/")
+        self.send_header("Location", "/ops/meetings.html" if slot else "/drop/")
         self.send_header("Content-Length", "0")
         self.end_headers()
 

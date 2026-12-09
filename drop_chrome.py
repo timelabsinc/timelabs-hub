@@ -48,6 +48,8 @@ MOBILE_FIX = """<style id="labs-mobile-fix">
    position on touch layouts; injected last so it wins. */
 @media (max-width:759px){
   .fab{bottom:calc(var(--nav-h,60px) + env(safe-area-inset-bottom,0px) + 18px) !important;}
+  /* Same as hub_shell: Drop is off the phone bottom bar, desktop keeps it. */
+  .appitem[data-tool="drop"]{display:none;}
 }
 @media (min-width:760px){
   /* Desktop already has Upload in the header. Two equally prominent upload

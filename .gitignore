@@ -25,3 +25,8 @@ __pycache__/
 .shopify-order-sync.json
 .sheet-backups/
 access.json
+
+# credentials and one-off backups found on the server — never commit
+.gdrive-token-meetings.json
+.vertex-service-account.json
+*.bak-*

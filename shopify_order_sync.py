@@ -78,6 +78,7 @@ query($n: Int!, $after: String, $q: String) {
         pageInfo { hasNextPage endCursor }
         nodes {
           title quantity currentQuantity image { url altText }
+          variantTitle variant { selectedOptions { name value } }
           priceAfterAllDiscountsBeforeTaxesSet { shopMoney { amount } }
         }
       }
@@ -93,6 +94,7 @@ query($id: ID!, $n: Int!, $after: String) {
       pageInfo { hasNextPage endCursor }
       nodes {
         title quantity currentQuantity image { url altText }
+        variantTitle variant { selectedOptions { name value } }
         priceAfterAllDiscountsBeforeTaxesSet { shopMoney { amount } }
       }
     }
@@ -156,6 +158,74 @@ def _line_snapshot(order):
             "line_total": total,
         })
     return out
+
+
+def _line_options(item):
+    """What the customer picked for one line, e.g. ``36 mm · Jubilee``.
+
+    ``variantTitle`` is Shopify's snapshot from the moment of purchase, so it
+    decides the values: an option renamed in the store later ("No Logo" to
+    "TLCO Logo") must not rewrite what an old order asked for. The live
+    variant only lends its option names, to turn a bare "36" under
+    "Size (mm)" into "36 mm". While it still agrees with the snapshot it is
+    used whole, which also keeps a value that itself contains " / " in one
+    piece. Once it disagrees, names are borrowed by position and only where
+    the name plainly describes a size.
+    """
+    title = str(item.get("variantTitle") or "").strip()
+    if not title or title.lower() == "default title":
+        return ""
+    selected = []
+    for option in ((item.get("variant") or {}).get("selectedOptions")) or []:
+        selected.append((str((option or {}).get("name") or "").strip(),
+                         str((option or {}).get("value") or "").strip()))
+    exact = bool(selected) and " / ".join(value for _name, value in selected) == title
+    if exact:
+        pairs = selected
+    else:
+        values = [part.strip() for part in title.split(" / ")]
+        names = ([name for name, _value in selected]
+                 if len(selected) == len(values) else [""] * len(values))
+        pairs = list(zip(names, values))
+    parts = []
+    for name, value in pairs:
+        if not value:
+            continue
+        if name and value.replace(".", "", 1).isdigit():
+            if "mm" in name.lower():
+                value = f"{value} mm"
+            elif exact:
+                value = f"{name} {value}"
+        parts.append(value)
+    return " · ".join(parts)
+
+
+def _checkout_options(order):
+    """Size, bracelet and logo choices for the whole order, as one line.
+
+    These are the build brief. The product title alone ("SEIJUST | Galaxy
+    Burst Dial") does not say which case size or bracelet was ordered, and
+    nothing else in the row did either.
+    """
+    items = (order.get("lineItems") or {}).get("nodes") or []
+
+    def live(item):
+        try:
+            return int(item.get("currentQuantity") or 0) > 0
+        except (TypeError, ValueError):
+            return False
+
+    current = [item for item in items if live(item)] or items
+    chosen = [(str(item.get("title") or "").strip(), _line_options(item))
+              for item in current]
+    chosen = [(title, options) for title, options in chosen if options]
+    if not chosen:
+        return ""
+    if len(current) == 1:
+        return chosen[0][1][:300]
+    return " + ".join(
+        f"{title}: {options}" if title else options
+        for title, options in chosen)[:300]
 
 
 def _complete_line_items(order):
@@ -283,6 +353,7 @@ def _ensure_sync_schema(conn):
             ("sale_total_paise", "INTEGER"),
             ("shopify_collected_paise", "INTEGER"),
             ("shopify_cancelled_at", "TEXT"),
+            ("shopify_options", "TEXT"),
             ("local_hidden", "INTEGER DEFAULT 0")):
         if name not in columns:
             conn.execute(f"ALTER TABLE orders ADD COLUMN {name} {declaration}")
@@ -493,6 +564,104 @@ def backfill_images(actor="shopify-image-backfill"):
         except Exception:
             pass
     return {"updated": updated, "missing": missing, "failed": failed}
+
+
+def backfill_money(actor="shopify-money-backfill"):
+    """Fill the collected amount on orders logged before the column existed.
+
+    The reconciler walks forward from a watermark and only revisits an order
+    Shopify reports as updated, so a row that was already paid and never
+    edited again keeps a null collected value forever. That null is not
+    harmless: the Operations Master reads it as an unknown, so Collected,
+    Due, payment completeness and profit all stay blank for the whole
+    storefront channel. Fills nulls only, and touches nothing else, because
+    a stored exact figure is evidence and a refetch is not grounds to
+    overwrite it.
+    """
+    try:
+        remote = _fetch_updates(DEFAULT_SINCE)
+    except Exception as e:
+        return {"updated": 0, "missing": 0, "unavailable": 0, "error": str(e)}
+    by_id = {o.get("id"): o for o in remote if o.get("id")}
+    conn = sqlite3.connect(DB, timeout=5)
+    _ensure_sync_schema(conn)
+    rows = conn.execute(
+        "SELECT id, shopify_order_id FROM orders "
+        "WHERE shopify_order_id IS NOT NULL "
+        "AND shopify_collected_paise IS NULL ORDER BY id").fetchall()
+    updated = missing = unavailable = 0
+    try:
+        for oid, shopify_id in rows:
+            order = by_id.get(shopify_id)
+            if not order:
+                missing += 1
+                continue
+            collected = _collected_paise(order)
+            if collected is None:
+                unavailable += 1
+                continue
+            conn.execute(
+                "UPDATE orders SET shopify_collected_paise=? WHERE id=?",
+                (collected, oid))
+            updated += 1
+        conn.commit()
+    finally:
+        conn.close()
+    if updated:
+        try:
+            hconn = sqlite3.connect(DB, timeout=5)
+            hconn.execute(
+                "INSERT INTO hub_events (app, kind, actor, detail) VALUES (?,?,?,?)",
+                ("orders", "shopify_money_backfill", actor,
+                 f"Recorded the collected amount on {updated} storefront order(s)"))
+            hconn.commit()
+            hconn.close()
+        except Exception:
+            pass
+    return {"updated": updated, "missing": missing, "unavailable": unavailable}
+
+
+def backfill_options(actor="shopify-options-backfill"):
+    """Record the checkout choices on storefront orders logged before the
+    column existed.
+
+    The reconciler only revisits an order Shopify reports as updated, so an
+    order that was never touched again would never learn its own size or
+    bracelet. Writes this one column and nothing else.
+    """
+    try:
+        remote = _fetch_updates(DEFAULT_SINCE)
+    except Exception as e:
+        return {"updated": 0, "missing": 0, "error": str(e)}
+    by_id = {o.get("id"): o for o in remote if o.get("id")}
+    conn = sqlite3.connect(DB, timeout=30)
+    _ensure_sync_schema(conn)
+    rows = conn.execute(
+        "SELECT id, shopify_order_id, shopify_options FROM orders "
+        "WHERE shopify_order_id IS NOT NULL AND shopify_order_id<>'' "
+        "ORDER BY id").fetchall()
+    updated = missing = 0
+    try:
+        for oid, shopify_id, stored in rows:
+            order = by_id.get(shopify_id)
+            if not order:
+                missing += 1
+                continue
+            options = _checkout_options(order)
+            if options == str(stored or ""):
+                continue
+            conn.execute(
+                "UPDATE orders SET shopify_options=? WHERE id=?",
+                (options or None, oid))
+            updated += 1
+        conn.commit()
+    finally:
+        conn.close()
+    if updated:
+        hub_event(
+            "shopify_options_backfill",
+            f"Recorded checkout options on {updated} storefront order(s)", actor)
+    return {"updated": updated, "missing": missing}
 
 
 def _same_number(a, b):
@@ -833,6 +1002,32 @@ def _sync_locked(actor):
                                  actor))
                             contact_review_order_no = order_no
                         outcome = "updated"
+                # Checkout choices ride beside the reconcile rather than in
+                # it: they never move money, stages or the supplier-conflict
+                # fingerprint. A change after the first fill is still written
+                # to the order's timeline, because a different size or
+                # bracelet is something whoever builds the watch must see.
+                stored_options = (
+                    str(existing["shopify_options"] or "") if existing else "")
+                try:
+                    options = _checkout_options(o)
+                except Exception as e:
+                    # A line of display text must never fail the order and
+                    # hold the watermark back for the money reconcile.
+                    options = stored_options
+                    print(f"[shopify-sync] order {o.get('name', '?')} "
+                          f"checkout options skipped: {e}", flush=True)
+                if options != stored_options:
+                    conn.execute(
+                        "UPDATE orders SET shopify_options=? WHERE id=?",
+                        (options or None, oid))
+                    if stored_options:
+                        conn.execute(
+                            "INSERT INTO order_events (order_id, kind, detail, actor) "
+                            "VALUES (?,?,?,?)",
+                            (oid, "shopify_options",
+                             "Checkout options changed on Shopify: "
+                             f"{stored_options} -> {options or 'none'}", actor))
                 conn.commit()
                 if outcome == "created":
                     created += 1
@@ -970,5 +1165,19 @@ if __name__ == "__main__":
     parser.add_argument(
         "--backfill-images", action="store_true",
         help="attach Shopify product images to existing local storefront orders")
+    parser.add_argument(
+        "--backfill-money", action="store_true",
+        help="fill the collected amount on storefront orders that never got one")
+    parser.add_argument(
+        "--backfill-options", action="store_true",
+        help="record size, bracelet and logo choices on existing storefront orders")
     args = parser.parse_args()
-    print(json.dumps(backfill_images() if args.backfill_images else sync(), indent=2))
+    if args.backfill_images:
+        result = backfill_images()
+    elif args.backfill_money:
+        result = backfill_money()
+    elif args.backfill_options:
+        result = backfill_options()
+    else:
+        result = sync()
+    print(json.dumps(result, indent=2))

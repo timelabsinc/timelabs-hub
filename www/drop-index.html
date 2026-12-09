@@ -1660,6 +1660,14 @@ async function gdList(){
     const can = key => i.admin || allowed === null ||
       (key === 'tools' ? i.role === 'full' || i.role === 'creator' : allowed.includes(key));
     document.querySelectorAll('.appitem[data-tool]').forEach(item => {
+      /* Same rule as hub_shell's WHOAMI_JS: Command is in the bar only for a
+         role whose home page it is. */
+      if(item.hasAttribute('data-home-only')){
+        if(can(item.dataset.tool) && i.home === (item.getAttribute('href') || '').split('?')[0]){
+          item.hidden = false; item.removeAttribute('aria-hidden'); item.removeAttribute('tabindex');
+        }
+        return;
+      }
       if(!can(item.dataset.tool)){
         item.hidden = true; item.setAttribute('aria-hidden','true'); item.tabIndex = -1;
       }

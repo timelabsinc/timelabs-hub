@@ -66,17 +66,42 @@ def gather():
     f = {}
     q = conn.execute
 
-    f["orders_7d"] = q("SELECT COUNT(*) FROM orders WHERE received_at >= "
-                       "date('now','-7 day')").fetchone()[0]
-    f["orders_30d"] = q("SELECT COUNT(*) FROM orders WHERE received_at >= "
-                        "date('now','-30 day')").fetchone()[0]
+    # Every count here excludes archived rows, the same way f["pipeline"] does.
+    # The 2026-08-03 cleanup archived 34 Shopify test and payment-collection
+    # orders; counting them made the 30 day figure read Rs 5,36,395 across 46
+    # orders when the real book was Rs 3,80,697 across 31, and a revenue number
+    # 41% too high is worse than no number at all.
+    LIVE = "COALESCE(local_hidden,0)=0"
+    f["orders_7d"] = q("SELECT COUNT(*) FROM orders WHERE " + LIVE +
+                       " AND received_at >= date('now','-7 day')").fetchone()[0]
+    f["orders_30d"] = q("SELECT COUNT(*) FROM orders WHERE " + LIVE +
+                        " AND received_at >= date('now','-30 day')").fetchone()[0]
     f["value_7d"] = q("SELECT COALESCE(SUM(price_inr*COALESCE(quantity,1)),0) "
-                      "FROM orders WHERE received_at >= date('now','-7 day')"
+                      "FROM orders WHERE " + LIVE +
+                      " AND received_at >= date('now','-7 day')"
                       ).fetchone()[0]
     f["value_30d"] = q("SELECT COALESCE(SUM(price_inr*COALESCE(quantity,1)),0) "
-                       "FROM orders WHERE received_at >= date('now','-30 day')"
+                       "FROM orders WHERE " + LIVE +
+                       " AND received_at >= date('now','-30 day')"
                        ).fetchone()[0]
-    f["orders_total"] = q("SELECT COUNT(*) FROM orders").fetchone()[0]
+    f["orders_total"] = q("SELECT COUNT(*) FROM orders WHERE " + LIVE).fetchone()[0]
+
+    # Meetings. Wrapped because these tables only exist once meeting_intake has
+    # run at least once, and context_sync must not start failing on a box where
+    # the intake has never been switched on.
+    try:
+        f["meeting_open"] = q("SELECT COUNT(*) FROM meeting_items WHERE status "
+                              "IN ('open','in_progress')").fetchone()[0]
+        f["meeting_built"] = q("SELECT COUNT(*) FROM meeting_items WHERE "
+                               "status='already_built'").fetchone()[0]
+        f["meeting_unrecorded"] = q("SELECT COUNT(*) FROM meeting_coverage "
+                                    "WHERE status='missing'").fetchone()[0]
+        f["meeting_last"] = q("SELECT MAX(started_at) FROM meetings").fetchone()[0]
+        f["meeting_top"] = q(
+            "SELECT title, band, repeat_count FROM meeting_items WHERE status "
+            "IN ('open','in_progress') ORDER BY score DESC LIMIT 5").fetchall()
+    except sqlite3.OperationalError:
+        f["meeting_open"] = None
 
     f["pipeline"] = [dict(r) for r in q(
         "SELECT status, COUNT(*) n FROM orders "
@@ -84,16 +109,21 @@ def gather():
         "('delivered','cancelled') GROUP BY status ORDER BY n DESC")]
 
     f["selling"] = [dict(r) for r in q(
-        "SELECT product, COUNT(*) n FROM orders WHERE received_at >= "
-        "date('now','-30 day') AND product IS NOT NULL "
+        "SELECT product, COUNT(*) n FROM orders WHERE " + LIVE +
+        " AND received_at >= date('now','-30 day') AND product IS NOT NULL "
         "GROUP BY product ORDER BY n DESC LIMIT 5")]
 
     # Same definition of "stuck" the Monday brief uses. Two places disagreeing
     # about what stuck means would be worse than either definition being wrong.
+    # Archived orders keep the status they were carrying when someone hid them,
+    # so 15 rows archived in the 2026-08-03 cleanup still read "ordered". Without
+    # this guard they age forever and get reported as stalled builds nobody can
+    # find, because the supplier queue and the orders list both filter them out.
     f["stuck"] = [dict(r) for r in q(
         "SELECT o.id, o.product, o.status, "
         "  (SELECT MAX(created_at) FROM order_events e WHERE e.order_id=o.id) last_move "
         "FROM orders o WHERE o.supplier_visible=1 "
+        "  AND COALESCE(o.local_hidden,0)=0 "
         "  AND o.status NOT IN ('delivered','cancelled','shipped') "
         "  AND COALESCE((SELECT MAX(created_at) FROM order_events e "
         "      WHERE e.order_id=o.id), o.received_at) < datetime('now','-7 day') "
@@ -201,13 +231,31 @@ def as_facts(conn, f):
     put(conn, "state/orders",
         f"Orders: {f['orders_7d']} in the last 7 days worth "
         f"{money(f['value_7d'])}, {f['orders_30d']} in 30 days worth "
-        f"{money(f['value_30d'])}. {f['orders_total']} order rows all time, "
-        f"of which {f['orders_hidden']} are hidden QA or test builds, so "
-        f"{f['orders_total'] - f['orders_hidden']} are real. "
-        f"{f['customers']} customers on file.")
+        # orders_total counts live rows only now, so the old phrasing
+        # ("N rows all time, of which M are hidden") subtracted a number that
+        # had already been excluded and read as a contradiction.
+        f"{money(f['value_30d'])}. {f['orders_total']} live orders all time, "
+        f"plus {f['orders_hidden']} archived QA or test rows that are left out "
+        f"of every figure here. {f['customers']} customers on file.")
 
     pipe = ", ".join(f"{r['status']}: {r['n']}" for r in f["pipeline"]) or "empty"
     put(conn, "state/pipeline", f"Open build pipeline right now, {pipe}.")
+
+    if f.get("meeting_open") is not None:
+        top = "; ".join(
+            f"{r['title'][:60]} [{r['band']}]"
+            + (f" raised {r['repeat_count']}x" if (r["repeat_count"] or 1) > 1 else "")
+            for r in f["meeting_top"])
+        text = (f"Meetings: {f['meeting_open']} open action items from recorded "
+                f"calls, {f['meeting_built']} already-built duplicates caught. "
+                f"Last meeting read {(f['meeting_last'] or 'never')[:10]}. "
+                f"Full board at /ops/meetings.html.")
+        if top:
+            text += f" Highest priority now: {top}."
+        if f["meeting_unrecorded"]:
+            text += (f" WARNING: {f['meeting_unrecorded']} calendar meeting(s) "
+                     "produced no notes from any recorder.")
+        put(conn, "state/meetings", text)
 
     owed = (f"Owed to the supplier: {money(f['owed'])} across "
             f"{f['bills_open']} agreed batch(es). "

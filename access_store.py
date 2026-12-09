@@ -28,7 +28,7 @@ NGINX_MAP = "/etc/nginx/conf.d/labs-access.conf"
 ALLOWLIST = "/etc/oauth2-proxy/allowlist.txt"
 
 # Mirrors ADMIN_EMAILS elsewhere; admins always resolve to the admin role.
-ADMINS = ("timelabs.inc@gmail.com", "schezan.m@gmail.com")
+ADMINS = ("timelabs.inc@gmail.com", "schezan.m@gmail.com", "chatconvert12@gmail.com")
 
 # A role is a landing page + the set of tools it may use. "*" means everything.
 ROLES = {
@@ -40,17 +40,26 @@ ROLES = {
     },
     "full": {
         "label": "Full",
-        "blurb": "Daily operations — dashboard, orders, Drop, Ledger, Command, Reddit and Board. "
-                 "Live Shopify publishing stays admin-only.",
+        "blurb": "Daily operations — dashboard, orders, Drop, Ledger, Command, Reddit, Board "
+                 "and Meetings. Live Shopify publishing stays admin-only.",
         "home": "/ops/",
-        "tools": ["face", "drop", "ledger", "chat", "orders", "reddit", "board"],
+        "tools": ["face", "drop", "ledger", "chat", "orders", "reddit", "board",
+                  "meetings", "studio", "renders", "colourways"],
+    },
+    "dev": {
+        "label": "Developer",
+        "blurb": "Full's daily tools minus the Ledger — no supplier bills or payment "
+                 "history. Per-order costs and profit stay admin-only regardless.",
+        "home": "/ops/",
+        "tools": ["face", "drop", "chat", "orders", "reddit", "board",
+                  "meetings", "studio", "renders", "colourways"],
     },
     "creator": {
         "label": "Creator",
         "blurb": "Content drafting in private Command conversations, plus Reddit, Drop and Board. "
                  "No orders, customers, margins, owner chats, sending or publishing.",
         "home": "/ops/command.html",
-        "tools": ["chat", "reddit", "drop", "board"],
+        "tools": ["chat", "reddit", "drop", "board", "studio", "renders", "colourways"],
     },
     "orders": {
         "label": "Orders",
@@ -70,6 +79,23 @@ ROLES = {
                  "name, phone, address, or price ever leaves the server for this role.",
         "home": "/ops/supplier.html",
         "tools": ["supplier"],
+    },
+    "automation": {
+        "label": "Automation",
+        "blurb": "Two surfaces only: the n8n workflow editor and the admin dashboard "
+                 "(with the database view the dashboard needs). No Hub, no Command, "
+                 "no Ledger, no order tools, nothing else under /ops.",
+        # Not "/ops/": a home of /ops/ means unrestricted in build_map(), and this
+        # role must be bounced off the Hub like every other confined role.
+        "home": "/ops/dashboard/",
+        "tools": ["n8n", "dashboard"],
+    },
+    "finance": {
+        "label": "Finance",
+        "blurb": "The finance-onboarding brief only — for the CA/bookkeeper. No orders, "
+                 "no customer list, no store tools; just the money-flow document.",
+        "home": "/ops/finance-onboarding.html",
+        "tools": ["finance"],
     },
 }
 # Unknown or partially-created accounts get no tools. Existing legacy members
@@ -177,6 +203,7 @@ _OPS_PATH_TO_TOOL = {
     "index.html": "face",
     "command.html": "chat",
     "order-form.html": "orders",
+    "china.html": "orders",
     "supplier.html": "supplier",
     "ledger.html": "ledger",
     "reddit.html": "reddit",
@@ -187,6 +214,11 @@ _OPS_PATH_TO_TOOL = {
     "product-updater.html": "price",
     "product-builder.html": "product",
     "board.html": "board",
+    "studio.html": "studio",
+    "renders.html": "renders",
+    "colourways.html": "colourways",
+    "meetings.html": "meetings",
+    "finance-onboarding.html": "finance",
 }
 
 
@@ -237,11 +269,27 @@ def can_open_path(email, uri):
         return can_use(email, "drop")
     if path == "/intake" or path.startswith("/intake/"):
         return role == "intake"
+    # n8n and the admin dashboard were admin-only by construction: the
+    # fallthrough below refuses every path outside /ops, /drop and /intake, and
+    # no /ops entry mapped "dashboard". Both now answer to a tool key instead,
+    # so a role can hold one surface without holding the Hub. No existing role
+    # carries these keys, so nothing that was refused before is allowed now.
+    if path == "/n8n" or path.startswith("/n8n/"):
+        return can_use(email, "n8n")
+    # The dashboard is a browser bundle with no key of its own — it reads the
+    # database over this same-origin route, with nginx attaching the Supabase
+    # key. Granting the page without this serves an empty shell, so the two are
+    # one permission. Nothing wider is proxied: /auth/v1/ and Studio stay shut.
+    if path.startswith("/sb/rest/v1/"):
+        return can_use(email, "dashboard")
     if path != "/ops" and not path.startswith("/ops/"):
         return False
     rel = path[4:].lstrip("/")
+    # Covers the entry document and its hashed /assets/ bundle.
+    if rel == "dashboard" or rel.startswith("dashboard/"):
+        return can_use(email, "dashboard")
     if rel == "tools.html":
-        return role in ("full", "creator")
+        return role in ("full", "dev", "creator")
     if rel.startswith("agent/"):
         return can_use(email, "chat")
     tool = _OPS_PATH_TO_TOOL.get(rel)

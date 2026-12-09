@@ -4,8 +4,15 @@
 Compose a brand-new product from a title, spec, price and photos, then push it
 live (or as a draft) to the store in one click. Photos can be pulled straight
 from Labs Drop — the picker mints a public share link per image so Shopify can
-fetch it — or pasted as URLs. All calls are admin-gated server-side.
+fetch it — uploaded from the machine you're sitting at, or pasted as URLs. All
+calls are admin-gated server-side.
+
+Uploads from this computer are not a separate storage path: they go into Drop
+under UPLOAD_DIR and are then shared exactly like a picked photo, so every
+product image stays in the media library, searchable and reusable, instead of
+existing only inside Shopify.
 """
+import json
 import os
 import sys
 import time
@@ -14,6 +21,10 @@ sys.path.insert(0, "/root/ops-dashboard")
 from hub_shell import HUB_STYLE, _appnav, hub_header, hub_footer, WHOAMI_JS, RTE_JS
 
 OUT = "/var/www/ops/product-builder.html"
+
+# Every photo uploaded from a computer lands here in Drop, so store imagery has
+# one home rather than being scattered across whatever folder was last open.
+UPLOAD_DIR = "website main images"
 
 # Common watch-mod part categories, offered as type suggestions.
 TYPES = ["Case", "Dial", "Hands", "Movement", "Bezel", "Bezel insert",
@@ -24,6 +35,7 @@ TYPES = ["Case", "Dial", "Hands", "Movement", "Bezel", "Bezel insert",
 def build():
     generated = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
     type_opts = "".join(f'<option value="{t}">' for t in TYPES)
+    upload_dir_js = json.dumps(UPLOAD_DIR)   # quoted + escaped for the script
     doc = f"""<!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
@@ -63,6 +75,9 @@ def build():
     background:var(--accent);color:#fff;font-size:9px;font-weight:700;text-align:center;
     text-transform:uppercase;letter-spacing:.04em;padding:1px 0;}}
   .img-actions{{display:flex;gap:8px;flex-wrap:wrap;}}
+  .up-status{{display:none;font-size:12px;color:var(--muted);margin-top:8px;line-height:1.5;}}
+  .up-bar{{height:3px;border-radius:2px;background:var(--card-2);overflow:hidden;margin-top:6px;}}
+  .up-bar i{{display:block;height:100%;width:0;background:var(--accent);transition:width .18s;}}
   .btn{{font-size:13px;font-weight:650;border-radius:var(--r-s);padding:9px 15px;cursor:pointer;
     border:1px solid var(--border);background:var(--card);color:var(--ink);
     display:inline-flex;align-items:center;gap:7px;transition:border-color .12s,transform .1s;}}
@@ -165,6 +180,10 @@ def build():
   </footer>
 </div></div>
 
+<!-- Lives outside #pb-root: render() rewrites that whole subtree, and a file
+     input that gets replaced mid-upload loses its FileList. -->
+<input type="file" id="f-file" accept="image/*" multiple hidden>
+
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 <script>{RTE_JS}</script>
 <script>
@@ -184,6 +203,7 @@ async function api(path,opts){{
 
 var form={{title:'',type:'',price:'',tags:'',desc:'',status:'DRAFT',images:[]}};
 var descRTE=null;
+var uploading=false;
 
 function render(){{
   $('pb-root').innerHTML=
@@ -204,12 +224,14 @@ function render(){{
       '<div class="pb-field"><label>Photos</label>'+
         '<div class="imgstrip" id="strip"></div>'+
         '<div class="img-actions">'+
+          '<button class="btn" id="from-file"><svg viewBox="0 0 24 24"><path d="M12 16V4"/><path d="M8 8l4-4 4 4"/><path d="M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"/></svg>Upload from this computer</button>'+
           '<button class="btn" id="from-drop"><svg viewBox="0 0 24 24"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M4 19h16"/></svg>Add from Drop</button>'+
           '<button class="btn" id="from-url"><svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-1 1"/><path d="M14 11a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l1-1"/></svg>Paste URL</button>'+
         '</div>'+
+        '<div class="up-status" id="up-status"></div>'+
         '<div class="urlrow" id="urlrow" style="display:none"><input id="f-url" class="pin" placeholder="https://… image link"><button class="btn" id="url-add">Add</button></div>'+
         '<button class="btn ai" id="ai-draft"><svg viewBox="0 0 24 24"><path d="M9 3l1.2 3.3L13.5 7.5 10.2 8.7 9 12 7.8 8.7 4.5 7.5l3.3-1.2z"/><path d="M17 12l.8 2.2L20 15l-2.2.8L17 18l-.8-2.2L14 15l2.2-.8z"/></svg>Draft the details with AI</button>'+
-        '<div class="hint">Add photos, then let AI read them and write the title, type, tags &amp; description. Photos from Drop are shared automatically so Shopify can fetch them; the first is the cover.</div>'+
+        '<div class="hint">Add photos, then let AI read them and write the title, type, tags &amp; description. Photos are shared automatically so Shopify can fetch them; the first is the cover. Anything you upload from this computer is filed in Drop under <b>{UPLOAD_DIR}</b> first, so it stays in the media library.</div>'+
       '</div>'+
       '<div class="pb-field"><label>Publish as</label>'+
         '<div class="seg" id="status-seg">'+
@@ -237,6 +259,7 @@ function render(){{
     $('status-seg').querySelectorAll('button').forEach(function(x){{x.classList.remove('active');}});
     b.classList.add('active');form.status=b.dataset.s;sync();
   }};}});
+  $('from-file').onclick=function(){{$('f-file').click();}};
   $('from-drop').onclick=openPicker;
   $('from-url').onclick=function(){{var r=$('urlrow');r.style.display=r.style.display==='none'?'flex':'none';if(r.style.display==='flex')$('f-url').focus();}};
   $('url-add').onclick=function(){{var u=$('f-url').value.trim();if(!u)return;if(!/^https?:\\/\\//.test(u)){{toast('Give a full https:// link');return;}}form.images.push(u);$('f-url').value='';drawImgs();sync();}};
@@ -285,8 +308,11 @@ function sync(){{
   var st=$('pv-status');
   st.textContent=form.status==='ACTIVE'?'Live':'Draft';
   st.className='pv-status '+(form.status==='ACTIVE'?'active':'draft');
-  $('create').disabled=!form.title.trim();
-  $('create').textContent=form.status==='ACTIVE'?'Create & publish product':'Create draft product';
+  // Creating mid-upload would push the product with only the photos that
+  // happened to have finished, so hold the button until the strip is settled.
+  $('create').disabled=!form.title.trim()||uploading;
+  $('create').textContent=uploading?'Uploading photos…'
+    :(form.status==='ACTIVE'?'Create & publish product':'Create draft product');
 }}
 
 async function submit(){{
@@ -317,6 +343,119 @@ function done(d){{
     '</div>';
   $('again').onclick=function(){{form={{title:'',type:'',price:'',tags:'',desc:'',status:'DRAFT',images:[]}};render();}};
 }}
+
+/* ---- Upload straight off this computer ----
+   Same destination as a picked photo: into Drop, then shared for a public
+   /raw URL Shopify can fetch. 6 MB chunks match Drop's own uploader and sit
+   inside nginx's 32m cap on /drop/api/. */
+var UPLOAD_DIR={upload_dir_js}, CHUNK=6*1024*1024;
+
+function upStatus(msg,pct){{
+  var e=$('up-status');if(!e)return;
+  e.style.display=msg?'block':'none';
+  e.innerHTML=msg?esc(msg)+(typeof pct==='number'?'<div class="up-bar"><i style="width:'+pct+'%"></i></div>':''):'';
+}}
+
+async function dropReq(path,body){{
+  var opts=body?{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify(body)}}:undefined;
+  var res=await fetch(DROP+path,opts);
+  if(res.status===403){{location.href='/oauth2/start?rd=/ops/product-builder.html';throw new Error('auth');}}
+  var d=await res.json().catch(function(){{return {{}};}});
+  if(!res.ok){{var err=new Error(d.error||'failed');err.status=res.status;throw err;}}
+  return d;
+}}
+
+async function ensureFolder(){{
+  /* /upload/finish makes the destination itself, so this is only here to keep
+     the folder visible in Drop from the first upload on. Never fatal — a real
+     permissions problem will surface on /upload/init with a better message. */
+  try{{ await dropReq('/mkdir',{{path:'',name:UPLOAD_DIR}}); }}catch(e){{}}
+}}
+
+async function uploadOne(file,label){{
+  var init=await dropReq('/upload/init',{{path:UPLOAD_DIR,name:file.name,size:file.size,
+    mtime:Math.floor((file.lastModified||0)/1000)}});
+  var id=init.id,sent=init.offset||0;
+  upStatus(label,Math.floor(100*sent/file.size));
+  while(sent<file.size){{
+    var res=await fetch(DROP+'/upload/chunk?id='+id+'&offset='+sent,
+      {{method:'PUT',body:file.slice(sent,Math.min(sent+CHUNK,file.size))}});
+    var d=await res.json().catch(function(){{return {{}};}});
+    if(res.status===409&&typeof d.offset==='number'){{sent=d.offset;continue;}}  // resync, don't restart
+    if(!res.ok)throw new Error(d.error||'upload failed');
+    sent=d.offset;
+    upStatus(label,Math.floor(100*sent/file.size));
+  }}
+  // finish de-duplicates names ("dial.jpg" -> "dial (2).jpg"), so share the
+  // name it actually wrote rather than the one we asked for.
+  var fin=await dropReq('/upload/finish',{{id:id}});
+  var s=await dropReq('/share',{{path:UPLOAD_DIR,name:fin.name}});
+  if(!s.url)throw new Error('uploaded, but no public link came back');
+  return s.url+'/raw';
+}}
+
+function looksLikeImage(f){{
+  /* Chrome reports an empty .type for some files depending on how they got
+     onto the disk (HEIC off an iPhone especially), so fall back to the
+     extension rather than dropping a photo the accept="image/*" dialog has
+     already vetted. */
+  return /^image\\//.test(f.type||'') ||
+         /\\.(jpe?g|png|gif|webp|avif|bmp|tiff?|heic|heif)$/i.test(f.name||'');
+}}
+
+async function uploadFromComputer(list){{
+  if(uploading)return;
+  var picked=Array.prototype.slice.call(list||[]);
+  if(!picked.length)return;                                   // dialog cancelled
+  var all=picked.filter(function(f){{return f.size>0;}});
+  var files=all.filter(looksLikeImage);
+  var skipped=all.length-files.length;
+  /* Always say something. The first cut of this returned silently when the
+     list came back empty, which is exactly what hid a bug that stopped every
+     upload before it started. */
+  if(!files.length){{
+    toast(!all.length?'That file is empty.'
+      :(all.length===1?'That file isn\\'t an image.':'None of those are image files.'));
+    return;
+  }}
+  var heic=files.some(function(f){{return /\\.hei[cf]$/i.test(f.name);}});
+
+  uploading=true;sync();
+  var btn=$('from-file');if(btn)btn.disabled=true;
+  var added=0,errs=[];
+  await ensureFolder();
+  for(var i=0;i<files.length;i++){{
+    var label=files.length>1?('Uploading '+(i+1)+' of '+files.length+' — '+files[i].name):('Uploading '+files[i].name);
+    try{{
+      form.images.push(await uploadOne(files[i],label));
+      added++;drawImgs();sync();
+    }}catch(e){{ errs.push(files[i].name+': '+e.message); }}
+  }}
+  uploading=false;
+  if(btn)btn.disabled=false;
+  drawImgs();sync();
+
+  /* One toast, not four — they share a single element and would overwrite
+     each other. The HEIC note stays put under the buttons instead. */
+  var msg=[];
+  if(added)msg.push(added+' photo'+(added===1?'':'s')+' uploaded to Drop / '+UPLOAD_DIR);
+  if(errs.length)msg.push(errs.length+' failed — '+errs[0]);
+  if(skipped)msg.push(skipped+' skipped (not an image)');
+  if(msg.length)toast(msg.join(' · '));
+  upStatus(heic?'One of those is a HEIC. It is safe in Drop, but Shopify usually will not accept it — if a photo does not appear on the product, re-export it as JPEG and add it again.':'');
+}}
+
+$('f-file').onchange=function(){{
+  /* Copy the FileList into a real array BEFORE touching .value. Setting
+     value='' empties the very FileList object this reference points at, so
+     reading it afterwards yields zero files and the upload silently does
+     nothing — no request, no error, no toast. Clearing value is still wanted,
+     so that re-picking the same file fires change again; it just has to
+     happen after the copy. */
+  var files=Array.prototype.slice.call(this.files||[]);
+  this.value='';
+  uploadFromComputer(files);
+}};
 
 /* ---- Drop photo picker ---- */
 var pk={{path:'',sel:{{}}}};

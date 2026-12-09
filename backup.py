@@ -39,9 +39,17 @@ import urllib.request
 
 BASE = "/root/ops-dashboard"
 DEST = "/root/backups"
-KEEP = 14          # nightly copies; ~two weeks of "undo the thing we broke"
+KEEP_DAYS = 7      # by age, so ad-hoc runs can't shrink the window (see prune)
+KEEP_MIN = 3       # ...but never hold fewer than this, however old they are
 STATUS = os.path.join(DEST, ".labs-backup-status.json")
 ORDER_PHOTOS = os.path.join(BASE, "data", "order-photos")
+# Hermes's own brain. It lives outside BASE, so it was invisible to this file
+# and was carried only by the legacy pg-backup.sh cron, whose rclone token died
+# on 2026-08-07 — which left SOUL/memories on exactly one disk for nine days
+# before anyone noticed. Deliberately excludes that directory's .env and its
+# .env.bak.* copies: the old cron said "NOT auth/secrets" and it was right.
+HERMES_HOME = "/root/.hermes"
+HERMES_BRAIN_ITEMS = ("SOUL.md", "config.yaml", "memories")
 REDDIT_MEDIA = os.path.join(BASE, "data", "reddit-media")
 REDDIT_MEDIA_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 
@@ -392,6 +400,44 @@ def _skip_reddit_media_name(name):
     return name.startswith(".") or low.endswith((".tmp", ".part"))
 
 
+def stage_hermes_brain(outdir, required, source=HERMES_HOME):
+    """Stage Hermes's SOUL, memories and config into the archive.
+
+    Absent home means Hermes isn't installed here, which is a legitimate box
+    layout, so that skips. But if the home DOES exist and an expected item is
+    missing, that raises rather than shrugging: a backup that silently stops
+    carrying something is the exact failure this whole file exists to prevent,
+    and it is how these files went nine days without an off-site copy.
+    """
+    if not os.path.lexists(source):
+        return 0
+    if os.path.islink(source) or not os.path.isdir(source):
+        raise RuntimeError("hermes home must be a real directory")
+
+    destination = os.path.join(outdir, "hermes-brain")
+    os.makedirs(destination, mode=0o700)
+    copied = 0
+    for item in HERMES_BRAIN_ITEMS:
+        path = os.path.join(source, item)
+        if not os.path.lexists(path):
+            raise RuntimeError(f"hermes brain is missing {item}")
+        if os.path.islink(path):
+            raise RuntimeError(f"hermes brain item is a symlink: {item}")
+        target = os.path.join(destination, item)
+        if os.path.isdir(path):
+            shutil.copytree(path, target, symlinks=False)
+            for base, _dirs, files in os.walk(target):
+                for filename in files:
+                    required.append(os.path.relpath(
+                        os.path.join(base, filename), outdir))
+                    copied += 1
+        else:
+            shutil.copy2(path, target)
+            required.append(os.path.relpath(target, outdir))
+            copied += 1
+    return copied
+
+
 def stage_reddit_media(outdir, required, source=REDDIT_MEDIA):
     """Stage durable Reddit draft images without transient or linked files."""
     if not os.path.lexists(source):
@@ -688,6 +734,9 @@ def main():
                             os.path.join(base, filename), tmp))
             else:
                 os.makedirs(photo_dst)
+            brain_count = stage_hermes_brain(tmp, required)
+            if brain_count:
+                notes.append(f"hermes-brain: {brain_count} files")
             reddit_count = stage_reddit_media(tmp, required)
             validate_reddit_media_links(
                 os.path.join(tmp, os.path.basename(HERMES_DB)),
@@ -704,14 +753,39 @@ def main():
         verify_archive(archive, required)
         status["local_ok"] = True
 
-        kept = sorted(f for f in os.listdir(DEST)
-                      if f.startswith("labs-os-") and f.endswith(".tar.gz"))
-        for old in kept[:-KEEP]:
-            os.remove(os.path.join(DEST, old))
+        # Prune by age AND by day, not by count. Keeping a fixed 14 copies
+        # silently broke the two weeks of undo it promised: twelve ad-hoc runs
+        # on Aug 3-4 ate the whole window, leaving under two days of real
+        # history while the archives grew to 381 MB and rclone pushed every one
+        # of them to Drive nightly. Age alone doesn't fix that — twelve copies
+        # of one Tuesday are all equally "recent" — so past the first day we
+        # keep only the newest archive of each day. KEEP_MIN is the floor, so a
+        # stretch with no backups never leaves us nothing to restore from.
+        archives = sorted(f for f in os.listdir(DEST)
+                          if f.startswith("labs-os-") and f.endswith(".tar.gz"))
+        now = time.time()
+        seen_days = set()
+        keep = set(archives[-KEEP_MIN:])
+        for name in reversed(archives):
+            path = os.path.join(DEST, name)
+            age = now - os.path.getmtime(path)
+            if age < 86400:
+                keep.add(name)          # today's runs stay at full granularity
+                continue
+            if age > KEEP_DAYS * 86400:
+                continue
+            day = time.strftime("%Y-%m-%d", time.localtime(os.path.getmtime(path)))
+            if day not in seen_days:
+                seen_days.add(day)
+                keep.add(name)
+        for old in archives:
+            if old not in keep:
+                os.remove(os.path.join(DEST, old))
+        kept = sorted(keep)
 
         size = os.path.getsize(archive) / 1024
         print(f"wrote and verified {archive} ({size:.0f} KB) — " + "; ".join(notes))
-        print(f"holding {len(kept[-KEEP:])} of {KEEP} nightly copies")
+        print(f"holding {len(kept)} archives ({KEEP_DAYS}d window, floor {KEEP_MIN})")
         offsite_ok, offsite = push_offsite(archive)
         status["offsite_ok"] = offsite_ok
         status["offsite"] = offsite

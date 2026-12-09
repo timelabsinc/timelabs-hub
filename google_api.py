@@ -16,6 +16,7 @@ import fcntl
 import functools
 import mimetypes
 import os
+import re
 import secrets
 import threading
 import time
@@ -57,8 +58,11 @@ def row_for(headers, data):
     """
     return [data.get(h, "") for h in headers]
 
-RECONNECT_HINT = ("Google isn't connected with permission to write Sheets. "
-                  "Open Drop, tap the cloud, and reconnect Google.")
+# Deliberately does not name one API: this fires for Sheets, Gmail and Calendar
+# now, and "permission to write Sheets" sent someone looking in the wrong place
+# when it was really the Gmail scope that was missing.
+RECONNECT_HINT = ("Google is connected, but without the permission this needs. "
+                  "Open Drop, tap the cloud, and reconnect Google to grant it.")
 
 _lock = threading.Lock()
 _mutation_thread_lock = threading.RLock()
@@ -115,14 +119,32 @@ def configured():
     return bool(_client()[0])
 
 
-def access_token():
-    """A valid access token from the shared cross-process credential store."""
+def access_token(slot=None):
+    """A valid access token from the shared cross-process credential store.
+
+    ``slot`` selects a second, independent connection under the same OAuth
+    client (see google_token_store). Default None is the original shared
+    credential every existing caller uses.
+    """
     import google_token_store
-    return google_token_store.access_token("[google]")
+    return google_token_store.access_token(
+        f"[google{':' + slot if slot else ''}]", slot=slot)
 
 
-def connected():
-    return access_token() is not None
+def connected(slot=None):
+    return access_token(slot) is not None
+
+
+def account_email(access):
+    """Whose account this token belongs to. Used to prove the intake is
+    pointed at the inbox that actually receives the meeting notes, rather
+    than reporting an encouraging zero from the wrong account."""
+    try:
+        data = _call("https://www.googleapis.com/drive/v3/about?fields=user",
+                     access)
+        return (data.get("user") or {}).get("emailAddress") or ""
+    except GoogleError:
+        return ""
 
 
 def _call(url, access, method="GET", payload=None, retry_server_errors=False):
@@ -177,8 +199,13 @@ def _call(url, access, method="GET", payload=None, retry_server_errors=False):
                                          or "permission" in low):
                 raise GoogleError(RECONNECT_HINT)
             if e.code == 403 and ("has not been used" in msg or "disabled" in msg):
-                raise GoogleError("The Google Sheets API isn't switched on for this "
-                                  "project yet — enable it in the Google Cloud console, "
+                # Name the API Google actually complained about. This used to
+                # always say "Sheets", which sent someone to enable the wrong
+                # API when it was really Gmail that was switched off.
+                named = re.match(r"\s*([A-Za-z0-9 .]+? API)\b", msg)
+                api = named.group(1) if named else "Google API"
+                raise GoogleError(f"The {api} isn't switched on for this project "
+                                  "yet — enable it in the Google Cloud console, "
                                   "wait a couple of minutes, then try again.")
             raise GoogleError(msg[:180] or f"Google API error {e.code}")
         except urllib.error.URLError as e:
@@ -948,3 +975,138 @@ def migrate_customers_tab(access):
                currency_cols=("Total spent", "Avg order value"),
                date_cols=("First order", "Last order"))
     return {"rows": n}
+
+
+# ------------------------------------------------- meeting intake (read-only)
+# Gmail, Calendar and Drive document export, added 2026-08-16 for the meeting
+# intake pipeline. All three are strictly read-only: this layer never sends
+# mail, never writes a calendar event and never edits a document. The scopes
+# below were added to /drop/api/gdrive/connect in the same pass, so a token
+# minted before that predates them and these calls raise the reconnect hint
+# rather than failing obscurely — the same trap the spreadsheets scope set in
+# 2026-07-22.
+GMAIL_API = "https://gmail.googleapis.com/gmail/v1/users/me"
+CALENDAR_API = "https://www.googleapis.com/calendar/v3"
+
+
+def gmail_search(access, query, limit=25):
+    """Message ids matching a Gmail search query, newest first."""
+    url = f"{GMAIL_API}/messages?" + urllib.parse.urlencode({
+        "q": query, "maxResults": max(1, min(int(limit), 100)),
+    })
+    data = _call(url, access)
+    return [m.get("id") for m in (data.get("messages") or []) if m.get("id")]
+
+
+def _gmail_body(payload):
+    """Depth-first walk for the best text part of a MIME tree.
+
+    Prefers text/plain. Falls back to text/html with tags stripped, because
+    tl;dv sends multipart where the plain part is occasionally just a link.
+    """
+    import base64
+    import html as html_mod
+
+    def decode(part):
+        raw = (part.get("body") or {}).get("data")
+        if not raw:
+            return ""
+        try:
+            return base64.urlsafe_b64decode(raw + "==").decode("utf-8", "replace")
+        except Exception:
+            return ""
+
+    plain, rich = [], []
+    stack = [payload or {}]
+    while stack:
+        part = stack.pop()
+        mime = part.get("mimeType") or ""
+        if mime == "text/plain":
+            plain.append(decode(part))
+        elif mime == "text/html":
+            rich.append(decode(part))
+        stack.extend(part.get("parts") or [])
+    text = "\n".join(t for t in plain if t).strip()
+    if not text and rich:
+        stripped = re.sub(r"(?is)<(script|style).*?</\1>", " ", "\n".join(rich))
+        stripped = re.sub(r"(?s)<[^>]+>", " ", stripped)
+        text = html_mod.unescape(re.sub(r"[ \t]{2,}", " ", stripped)).strip()
+    return text
+
+
+def gmail_message(access, msg_id):
+    """One message as {id, subject, from, date, text}. Never marks it read."""
+    url = f"{GMAIL_API}/messages/{urllib.parse.quote(str(msg_id))}?format=full"
+    data = _call(url, access)
+    headers = {
+        (h.get("name") or "").lower(): h.get("value") or ""
+        for h in ((data.get("payload") or {}).get("headers") or [])
+    }
+    return {
+        "id": data.get("id"),
+        "thread_id": data.get("threadId"),
+        "subject": headers.get("subject", ""),
+        "from": headers.get("from", ""),
+        "date": headers.get("date", ""),
+        "internal_ms": int(data.get("internalDate") or 0),
+        "text": _gmail_body(data.get("payload")),
+    }
+
+
+def calendar_events(access, time_min, time_max, calendar_id="primary"):
+    """Events in a window, singly-expanded. Read-only; used as the coverage
+    baseline for 'did every meeting actually get recorded'."""
+    url = f"{CALENDAR_API}/calendars/{urllib.parse.quote(calendar_id)}/events?" + \
+        urllib.parse.urlencode({
+            "timeMin": time_min, "timeMax": time_max,
+            "singleEvents": "true", "orderBy": "startTime", "maxResults": 250,
+        })
+    data = _call(url, access)
+    out = []
+    for ev in data.get("items") or []:
+        start = (ev.get("start") or {}).get("dateTime")
+        end = (ev.get("end") or {}).get("dateTime")
+        if not start:
+            continue  # all-day entries are not meetings
+        out.append({
+            "event_id": ev.get("id"),
+            "title": ev.get("summary") or "",
+            "start": start,
+            "end": end,
+            "cancelled": (ev.get("status") == "cancelled"),
+            "attendee_count": len(ev.get("attendees") or []),
+            "conference_link": (ev.get("hangoutLink")
+                                or ((ev.get("conferenceData") or {}).get("conferenceId"))
+                                or ""),
+        })
+    return out
+
+
+def drive_search(access, query, limit=25,
+                 fields="id,name,mimeType,createdTime,modifiedTime,webViewLink"):
+    """Generic Drive query. ``query`` is raw Drive query syntax."""
+    url = "https://www.googleapis.com/drive/v3/files?" + urllib.parse.urlencode({
+        "q": query,
+        "pageSize": max(1, min(int(limit), 100)),
+        "orderBy": "modifiedTime desc",
+        "fields": f"files({fields})",
+        "supportsAllDrives": "true",
+        "includeItemsFromAllDrives": "true",
+    })
+    return (_call(url, access).get("files") or [])
+
+
+def export_doc_text(access, file_id, max_chars=120_000):
+    """Plain text of a Google Doc. Returns '' when the export is not text."""
+    url = (f"https://www.googleapis.com/drive/v3/files/"
+           f"{urllib.parse.quote(str(file_id))}/export?mimeType=text/plain")
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {access}"})
+    try:
+        with urllib.request.urlopen(req, timeout=45) as r:
+            return r.read().decode("utf-8", "replace")[:max_chars]
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            raise GoogleError(RECONNECT_HINT)
+        raise GoogleError(f"Drive export failed ({e.code})")
+    except Exception as e:
+        raise GoogleError(str(e))

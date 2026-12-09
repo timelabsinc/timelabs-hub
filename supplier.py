@@ -99,6 +99,14 @@ SUP_CSS = r"""
   .stagebar{display:flex;gap:6px;overflow-x:auto;-webkit-overflow-scrolling:touch;
     scrollbar-width:none;padding-bottom:2px;}
   .stagebar::-webkit-scrollbar{display:none;}
+  /* Only once the row actually overflows: a soft edge so it reads as "there
+     is more sideways" instead of as a chip that happens to end at the screen.
+     Hiding the scrollbar without this is how you get a filter bar whose
+     selected stage sits off-screen with nothing saying so. */
+  .stagebar.scrolls{mask-image:linear-gradient(to right,transparent 0,#000 16px,
+    #000 calc(100% - 16px),transparent 100%);
+    -webkit-mask-image:linear-gradient(to right,transparent 0,#000 16px,
+    #000 calc(100% - 16px),transparent 100%);}
   .stg{flex:none;display:inline-flex;align-items:center;gap:7px;white-space:nowrap;
     border:1px solid var(--border);background:var(--card);color:var(--muted);
     border-radius:999px;padding:8px 14px;font:inherit;font-size:13px;font-weight:650;
@@ -128,6 +136,25 @@ SUP_CSS = r"""
     -webkit-appearance:none;appearance:none;}
   .ssearch:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-bg);}
   .syncline{margin-top:8px;}
+  /* The reference block folds away on a phone. It is three stacked summaries
+     (needs-action tiles, the money strip, the explainer) and on a 390x844
+     screen they pushed the first build card about 1250px down — on the page
+     whose only question is "what do I build next". Nothing is removed: the
+     two facts worth glancing at ride in the summary line, and one tap brings
+     the whole thing back. Desktop has the room, so it stays open there and
+     the summary line disappears entirely. */
+  #queue-extra > summary{list-style:none;cursor:pointer;display:flex;align-items:center;
+    gap:8px;padding:9px 12px;margin-top:10px;background:var(--card);
+    border:1px solid var(--border);border-radius:var(--r-s);
+    font-size:12.5px;color:var(--muted);min-height:40px;}
+  #queue-extra > summary::-webkit-details-marker{display:none;}
+  #queue-extra > summary b{color:var(--ink);font-weight:700;}
+  #queue-extra > summary .qxchev{margin-left:auto;transition:transform .15s var(--ease);}
+  #queue-extra > summary .qxchev svg{width:15px;height:15px;stroke:currentColor;fill:none;
+    stroke-width:2;stroke-linecap:round;stroke-linejoin:round;display:block;}
+  #queue-extra[open] > summary{margin-bottom:2px;}
+  #queue-extra[open] > summary .qxchev{transform:rotate(180deg);}
+  @media(min-width:760px){ #queue-extra > summary{display:none;} }
 
   /* Money, always visible — the owner's standing ask that the queue show
      totals rather than making him open something else to find them. Costs
@@ -179,6 +206,14 @@ SUP_CSS = r"""
     .fbar{flex-wrap:wrap;}
     .ssearch{flex:1 1 100%;}
     .fbar .fbtn{flex:1 1 0;justify-content:center;}
+  }
+  /* Three buttons sharing one phone row: "Add build" and "New batch" both
+     broke across two lines, which reads as four controls rather than two.
+     The leading icon is the cheapest thing in the button, so it goes first
+     and the label stays on one line. */
+  @media(max-width:439px){
+    .fbar .fbtn{white-space:nowrap;padding-left:10px;padding-right:10px;}
+    .fbar .fbtn > svg:first-child{display:none;}
   }
 
   .fpanel{display:none;margin-top:10px;padding:13px;background:var(--card);
@@ -488,7 +523,10 @@ SUP_CSS = r"""
     margin:12px 0 calc(10px + env(safe-area-inset-bottom));box-shadow:var(--shadow-lg);
     flex-wrap:wrap;}
   .bulkbar.on{display:flex;}
-  .fbtn.newbatch{border-color:var(--accent);color:var(--accent);background:var(--accent-bg);}
+  .fbtn.newbatch,.fbtn.addbuild{border-color:var(--accent);color:var(--accent);
+    background:var(--accent-bg);}
+  .add-hint{font-size:12px;color:var(--muted);line-height:1.5;margin:2px 4px 10px;}
+  .add-err{font-size:12.5px;color:var(--bad);margin:0 4px 8px;min-height:1em;}
   .fbtn.newbatch.on{background:var(--accent);color:#fff;border-color:var(--accent);}
   /* Says what to do while picking. Selection used to live behind the Filters
      panel, where nobody would look for it — this replaces that with a mode
@@ -677,8 +715,12 @@ function sortOrders(list){
   return c;
 }
 
-function supplierPhotoUrl(o,n){
-  return API+'/supplier/photo?id='+o.id+'&n='+n+'&v='+encodeURIComponent(o.photo_rev||'none');
+/* thumb=true asks for the cached ~640px copy. The card draws these at about
+   150px and the hover preview at 300px, so the original was never doing any
+   work there — only the lightbox, which opens deliberately, gets it. */
+function supplierPhotoUrl(o,n,thumb){
+  return API+'/supplier/photo?id='+o.id+'&n='+n+'&v='+encodeURIComponent(o.photo_rev||'none')
+    +(thumb?'&t=1':'');
 }
 function photoEl(o){
   if(!o.photos){
@@ -686,7 +728,7 @@ function photoEl(o){
   }
   return '<button type="button" class="oshot" data-lb="'+o.id+'" data-n="'+o.photos+'" '+
     'aria-label="Open '+o.photos+' reference photo'+(o.photos===1?'':'s')+' for order '+(o.order_no||o.id)+'">'+
-    '<img src="'+supplierPhotoUrl(o,0)+'" alt="Reference photo for order '+o.id+'" loading="lazy">'+
+    '<img src="'+supplierPhotoUrl(o,0,true)+'" alt="Reference photo for order '+o.id+'" loading="lazy" decoding="async">'+
     (o.photos>1?'<span class="more">+'+(o.photos-1)+'</span>':'')+'</button>';
 }
 var photoOrderId=0;
@@ -841,9 +883,17 @@ function drawStageBar(counts){
   bar.querySelectorAll('.stg').forEach(function(c){
     c.onclick=function(){ focusMode=''; filter=c.dataset.f; render(); window.scrollTo({top:0,behavior:'smooth'}); };
   });
+  /* Rewriting innerHTML drops the row back to scrollLeft 0, and render() runs
+     on every background refresh — so without this the stage you are filtered
+     to silently scrolls out of sight every 30 seconds. Set scrollLeft by hand
+     rather than scrollIntoView(), which would drag the whole page with it. */
+  bar.classList.toggle('scrolls',bar.scrollWidth>bar.clientWidth+2);
+  var on=bar.querySelector('.stg.on');
+  if(on)bar.scrollLeft=Math.max(0,on.offsetLeft-(bar.clientWidth-on.offsetWidth)/2);
 }
 
 function drawFocus(){
+  drawExtraSummary();
   var active=ORDERS.filter(function(o){return o.status!=='cancelled';});
   var pending=active.filter(function(o){return o.status===PIPELINE[0];}).length;
   var missing=active.filter(function(o){return !o.photos;}).length;
@@ -1085,7 +1135,7 @@ function byId(id){ return ORDERS.filter(function(x){return x.id===id;})[0]; }
 function showPeek(id,anchor){
   var p=$('peek'), img=$('peek-img'), o=byId(id);if(!o)return;
   var key=id+':'+(o.photo_rev||'none');
-  if(img.dataset.for!==key){ img.src=supplierPhotoUrl(o,0); img.dataset.for=key; }
+  if(img.dataset.for!==key){ img.src=supplierPhotoUrl(o,0,true); img.dataset.for=key; }
   p.classList.add('on');
   /* place it beside the thumb, then nudge back inside the viewport */
   var r=anchor.getBoundingClientRect(), w=300, h=300, m=10;
@@ -1200,7 +1250,7 @@ $('lb-remove').onclick=async function(){
   b.disabled=false;
 };
 document.addEventListener('keydown',function(e){
-  if(e.key==='Escape'){ closeLb(); closeSheet(); }
+  if(e.key==='Escape'){ closeLb(); closeSheet(); closeAdd(); }
   else if($('lb').classList.contains('on')){
     if(e.key==='ArrowLeft')$('lb-prev').click();
     if(e.key==='ArrowRight')$('lb-next').click();
@@ -1567,6 +1617,23 @@ function drawMoney(){
         (owed<-0.5?'In credit':'You owe')+'</div><div class="mv">'+
         inr(Math.abs(owed))+'</div></div>';
   box.innerHTML=html;
+  drawExtraSummary();
+}
+
+/* The folded block still has to say whether it is worth opening. Two facts
+   earn that line: how many builds want something done, and the one number
+   that is actually money. */
+function drawExtraSummary(){
+  var el=$('qx-text'); if(!el)return;
+  var active=ORDERS.filter(function(o){return o.status!=='cancelled';});
+  var need=active.filter(function(o){
+    return o.status===PIPELINE[0]||!o.photos||o.supplier_cost==null;}).length;
+  var bits=[need?'<b>'+need+'</b> need'+(need===1?'s':'')+' something':'Nothing needs action'];
+  if(ARREARS){
+    var owed=ARREARS.owed_inr||0;
+    bits.push((owed<-0.5?'in credit ':'you owe <b>')+inr(Math.abs(owed))+(owed<-0.5?'':'</b>'));
+  }
+  el.innerHTML=bits.join(' \u00b7 ');
 }
 
 /* ---- bulk buttons ---- */
@@ -1605,6 +1672,33 @@ $('bulk-bill').onclick=function(){
    batch is normally "the outstanding watches" — untick the few that aren't
    ready rather than hunting for the many that are. Two batches from one
    queue is then just: pick some, create, pick the rest, create. */
+/* Add a build without going round through the order form. Owner's call on
+   2026-09-22: the supplier gets this too, because the person standing in front
+   of the watch is usually not the person at the order form. The server decides
+   what a build logged here may be (stock, no customer, no price, already in
+   the queue); this sheet only collects the three things it needs. */
+function openAdd(){
+  ['add-product','add-note'].forEach(function(k){$(k).value='';});
+  $('add-qty').value='1';$('add-err').textContent='';
+  $('add-sheet').classList.add('on');
+  setTimeout(function(){$('add-product').focus();},60);
+}
+function closeAdd(){ $('add-sheet').classList.remove('on'); }
+$('addbuild').onclick=openAdd;
+$('add-bg').onclick=closeAdd;
+$('add-cancel').onclick=closeAdd;
+$('add-save').onclick=async function(){
+  var btn=this, product=$('add-product').value.trim();
+  if(!product){ $('add-err').textContent='Say what is being built.'; $('add-product').focus(); return; }
+  btn.disabled=true; $('add-err').textContent='';
+  try{
+    var d=await jpost('/supplier/create',{product:product,
+      quantity:Number($('add-qty').value)||1, notes:$('add-note').value.trim()});
+    closeAdd(); toast('Build #'+d.order_no+' added'); await load(true);
+  }catch(e){ $('add-err').textContent=e.message; }
+  btn.disabled=false;
+};
+
 $('newbatch').onclick=function(){
   if(selectMode){ exitSelect(); return; }
   var n=unbilledIds().length;
@@ -1715,8 +1809,18 @@ document.addEventListener('visibilitychange',function(){
   if(!document.hidden&&!busyEditing())load(true); });
 setInterval(function(){ if(!document.hidden&&!busyEditing())load(true); },30000);
 load();
-/* Arriving on a #batch-N link should open Batches, not the queue. */
-if(/^#batch-\d+$/.test(location.hash||'')){
+/* Desktop has room for the reference block, so it is simply always open
+   there and the summary line is hidden by CSS. Driven from JS rather than by
+   overriding the <details> UA rule, which is not reliable across engines. */
+var _wide=window.matchMedia('(min-width:760px)');
+function syncQueueExtra(){ var d=$('queue-extra'); if(d&&_wide.matches)d.open=true; }
+_wide.addEventListener('change',syncQueueExtra);
+syncQueueExtra();
+
+/* Arriving on a #batch-N link should open Batches, not the queue. Home's
+   "nobody can follow" card links to plain #batches for the same reason: the
+   courier reference is a batch field, so that is the tab to land on. */
+if(/^#batch(es|-\d+)$/.test(location.hash||'')){
   var _bt=document.querySelector('.tabs button[data-tab="bills"]');
   if(_bt)_bt.click();
 }
@@ -1765,6 +1869,10 @@ def build():
           Filters<span class="cnt" id="fcount" style="display:none"></span>
           <svg class="chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
         </button>
+        <button class="fbtn addbuild" id="addbuild">
+          <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+          <span>Add build</span>
+        </button>
         <button class="fbtn newbatch" id="newbatch">
           <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
           <span>New batch</span>
@@ -1800,7 +1908,9 @@ def build():
   <!-- Reference, not controls, so it scrolls away. Kept inside .stop these
        three added ~120px to a header that is pinned for the whole session:
        on a 390x844 phone the queue itself was left about half a card. -->
-  <div id="queue-extra">
+  <details id="queue-extra">
+      <summary id="qx-sum"><span id="qx-text">Totals and what needs action</span>
+        <span class="qxchev"><svg viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></span></summary>
       <div class="focusbox">
         <div class="focushead"><b>Needs action</b><span>Tap a count to focus the list</span></div>
         <div class="focusbar" id="focusbar"></div>
@@ -1828,7 +1938,7 @@ def build():
           isn't on any batch.</p>
         </div>
       </details>
-  </div>
+  </details>
 
   <section class="pane on" id="pane-queue">
     <main id="list"><div class="sempty">Loading&hellip;</div></main>
@@ -1859,6 +1969,28 @@ def build():
     <div class="sheet-grab"></div>
     <h3 id="sheet-title">Order</h3>
     <div id="sheet-opts"></div>
+  </div>
+</div>
+
+<div class="sheet" id="add-sheet" role="dialog" aria-modal="true" aria-label="Add a build">
+  <div class="sheet-bg" id="add-bg"></div>
+  <div class="sheet-in">
+    <div class="sheet-grab"></div>
+    <h3>Add a build</h3>
+    <div class="be-field"><label for="add-product">What is being built</label>
+      <input id="add-product" type="text" autocomplete="off"
+             placeholder="e.g. datejust arabic light blue dial 36mm NH35"></div>
+    <div class="be-field"><label for="add-qty">How many</label>
+      <input id="add-qty" type="number" min="1" max="100" step="1" inputmode="numeric" value="1"></div>
+    <div class="be-field"><label for="add-note">Note &mdash; optional</label>
+      <textarea id="add-note" rows="2" placeholder="Sizing, deadline, anything to remember"></textarea></div>
+    <p class="add-hint">Lands in the queue straight away as a stock build &mdash; no customer,
+      no price. If it belongs to a customer's order, log that one in the order form instead.</p>
+    <p class="add-err" id="add-err"></p>
+    <div class="be-foot">
+      <button type="button" class="cancel" id="add-cancel">Cancel</button>
+      <button type="button" class="save" id="add-save">Add build</button>
+    </div>
   </div>
 </div>
 

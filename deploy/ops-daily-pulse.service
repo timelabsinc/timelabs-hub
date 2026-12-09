@@ -1,0 +1,8 @@
+[Unit]
+Description=Labs OS morning pulse to WhatsApp (owner DM, WHATSAPP_PULSE_TARGET)
+After=network.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/ops-dashboard
+ExecStart=/usr/bin/python3 /root/ops-dashboard/daily_pulse.py --send
