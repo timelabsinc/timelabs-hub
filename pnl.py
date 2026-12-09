@@ -15,11 +15,11 @@ Where each line comes from:
                  id), so "website + direct" needs no de-duplication here.
                  Stock builds, cancelled orders and refunded/voided storefront
                  orders are left out.
-  Cost of sales  each order's own supplier_cost where the supplier entered
-                 one. Orders without one take an average (see _cost_orders):
-                 the old Chinese parts invoices spread over the early orders,
-                 the average billed build for later ones. Costs land in the
-                 month the watch sold.
+  Cost of sales  each order's own supplier_cost where the build supplier
+                 entered one, in the month the watch sold; plus every China
+                 supplier bill in the Ledger, in the month of the bill. An
+                 order with no cost in a month with no China bill takes the
+                 average billed build (see _cost_orders).
   Bank FX        the gap between the market rate and what a dollar really
                  cost, split OUT of the cost rather than added on top.
   Everything else  typed in by hand (the `expenses` table) — courier, gateway
@@ -66,10 +66,6 @@ GST_RATE = 18.0
 # Storefront orders whose money went back; they are not revenue.
 DEAD_FINANCIAL = ("refunded", "voided")
 
-# The old parts invoices are spread over the early sales only while that gives
-# a believable cost per watch: at most this many times the average real build.
-OLD_AVG_CEILING = 3
-
 
 def ensure_schema(conn):
     conn.execute("""CREATE TABLE IF NOT EXISTS expenses (
@@ -91,7 +87,7 @@ def _cols(conn, table):
 def _blank():
     return {"rev_web": 0.0, "rev_direct": 0.0, "orders": 0,
             "parts": 0.0, "freight": 0.0, "bank": 0.0,
-            "est": 0.0, "est_orders": 0, "ch": {},
+            "est": 0.0, "est_orders": 0, "bills": 0.0, "ch": {},
             "exp": {k: 0.0 for k, _, _ in CATEGORIES}}
 
 
@@ -107,12 +103,12 @@ def _month_range(first, last):
 
 
 def _sold_orders(db_path, notes):
-    """Orders that count as sales, plus the date per-build costing began."""
+    """Orders that count as sales."""
     conn = sqlite3.connect(db_path, timeout=5)
     try:
         cols = _cols(conn, "orders")
         if not cols:
-            return [], None
+            return []
 
         def col(name, default):
             return name if name in cols else default
@@ -125,14 +121,10 @@ def _sold_orders(db_path, notes):
             "FROM orders WHERE received_at IS NOT NULL").fetchall()
     finally:
         conn.close()
-    sold, costing_began = [], None
+    sold = []
     for when, source, price, qty, status, fin_status, is_stock, cost, ccy in rows:
         if len(when or "") < 7:
             continue
-        if cost is not None and (costing_began is None or when < costing_began):
-            # Stock builds count here too: the supplier was already charging
-            # per build by then, whoever the watch was for.
-            costing_began = when
         if is_stock or status == "cancelled" or fin_status in DEAD_FINANCIAL:
             continue
         if price is None:
@@ -144,21 +136,28 @@ def _sold_orders(db_path, notes):
         sold.append({"when": when, "ym": when[:7], "web": source == "website", "src": source.strip(),
                      "revenue": float(price) * qty, "qty": qty,
                      "cost": None if cost is None else float(cost), "ccy": ccy})
-    return sold, costing_began
+    return sold
 
 
-def _invoices(db_path, months, notes, market):
-    """Split suppliers.db in two. Invoices written by an acknowledged supplier
-    bill are already carried by their orders' own costs, so only their freight
-    is taken (it lives on the bill, not the build). Everything else is the old
-    parts buying from the Chinese supplier, returned as one pool to be spread
-    across the orders that have no cost of their own."""
-    pool = {"parts": 0.0, "freight": 0.0, "bank": 0.0}
+def _invoices(db_path, months, notes, market, first_ym):
+    """Put the supplier invoices in suppliers.db into the months.
+
+    Invoices written by an acknowledged build-supplier bill are already
+    carried by their orders' own costs, so only their freight is taken (it
+    lives on the bill, not the build). Every other invoice is a China
+    supplier bill and is counted whole in the month it is dated: goods under
+    parts, the bill's own shipping plus any freight and customs under freight,
+    and what the bank took above the market rate under bank. Bills dated
+    before the first recorded sale bought watches whose sales are not in this
+    system, so they are reported, not charged.
+
+    Returns the months that carry a China bill."""
+    bill_months = set()
     conn = sqlite3.connect(db_path, timeout=5)
     try:
         cols = _cols(conn, "invoices")
         if not cols:
-            return pool
+            return bill_months
 
         def col(name, default="NULL"):
             return name if name in cols else default
@@ -170,65 +169,65 @@ def _invoices(db_path, months, notes, market):
     finally:
         conn.close()
     for ym, ccy, total, total_inr, freight, customs, parsed_by, ship, rate in rows:
+        dated = bool(ym) and len(ym) == 7
         if parsed_by == "supplier-queue":
-            if ship and ym and len(ym) == 7:
+            if ship and dated:
                 rate = rate or (USD_INR if ccy == "USD" else 1.0)
                 months.setdefault(ym, _blank())["freight"] += float(ship) * float(rate)
             continue
-        pool["freight"] += float(freight) + float(customs)
+        total, ship = float(total), float(ship)
+        bank = 0.0
         if ccy == "USD":
-            goods = float(total) * market
-            pool["parts"] += goods
+            goods, ship_inr = total * market, ship * market
             if total_inr is None:
                 # fx_apply.py hasn't put an INR figure on this invoice yet, so
                 # what the bank took is unknown, not zero.
                 notes["invoices_without_inr"] += 1
             else:
-                pool["bank"] += float(total_inr) - goods
+                bank = float(total_inr) - goods
         elif total_inr is not None:
-            pool["parts"] += float(total_inr)
+            goods = float(total_inr)
+            ship_inr = goods * ship / total if total else 0.0
         elif ccy == "INR":
-            pool["parts"] += float(total)
+            goods, ship_inr = total, ship
         else:
             notes["invoices_without_inr"] += 1
-    return pool
+            continue
+        landing = float(freight) + float(customs)
+        cost = goods + bank + landing
+        if not dated or first_ym is None or ym < first_ym:
+            notes["bills_before_records"] = round(notes.get("bills_before_records", 0) + cost, 2)
+            continue
+        m = months.setdefault(ym, _blank())
+        m["parts"] += goods - ship_inr
+        m["freight"] += ship_inr + landing
+        m["bank"] += bank
+        m["bills"] += cost
+        bill_months.add(ym)
+    return bill_months
 
 
-def _cost_orders(sold, costing_began, pool, months, notes, market):
-    """Put a cost on every sale: its own where the supplier entered one, an
-    average where not. Working out a true cost per watch is not practical
-    (the owner's call), so the uncosted ones share an average:
+def _cost_orders(sold, bill_months, months, notes, market):
+    """Put a cost on every sale. Working out a true cost per watch is not
+    practical (the owner's call), so:
 
-      before per-build costing began — the old Chinese parts invoices, spread
-        evenly over the units sold in that period;
-      after — the average of the builds that do have a cost, on the grounds
-        that an unbilled build will cost about what its neighbours did.
-
-    Either average stands in for the other when its own basis is empty."""
+      the order's own supplier cost, where the build supplier entered one;
+      nothing, where the month has a China supplier bill — that bill is
+        already in the month and is what those watches cost, so adding an
+        average on top would count them twice;
+      otherwise the average of the builds that do have a cost, on the grounds
+        that an unbilled build will cost about what its neighbours did."""
     known = [(o["cost"] * (USD_INR if o["ccy"] == "USD" else 1.0)) / o["qty"]
              for o in sold if o["cost"] is not None]
     avg_new = sum(known) / len(known) if known else None
-    is_old = lambda o: costing_began is None or o["when"] < costing_began
-    old_units = sum(o["qty"] for o in sold if o["cost"] is None and is_old(o))
-    pool_total = sum(pool.values())
-    old_unit = {k: v / old_units for k, v in pool.items()} if old_units and pool_total else None
-    if old_unit and avg_new and sum(old_unit.values()) > OLD_AVG_CEILING * avg_new:
-        # Too few early sales to carry the old invoices: on the live data one
-        # watch was handed all of them (about 22 lakh). Those sales take the
-        # newer average instead and the invoices are reported, not charged.
-        notes["pool_spread_over"] = old_units
-        old_unit = None
-    if pool_total and not old_unit:
-        notes["unallocated_pool"] = round(pool_total, 2)
-    notes["avg_old_unit"] = round(sum(old_unit.values()), 2) if old_unit else None
     notes["avg_new_unit"] = round(avg_new, 2) if avg_new is not None else None
-    notes["costing_began"] = (costing_began or "")[:10] or None
+    notes["covered_by_bills"] = 0
 
     for o in sold:
         m = months.setdefault(o["ym"], _blank())
         # The same figures again per sales channel (the order's `source`), so
         # the page can filter by channel. Only what belongs to an order is
-        # split; supplier-bill freight and typed expenses are per month.
+        # split; supplier bills and typed expenses are per month.
         c = m["ch"].setdefault(o["src"], {"orders": 0, "revenue": 0.0, "parts": 0.0,
                                           "freight": 0.0, "bank": 0.0,
                                           "est": 0.0, "est_orders": 0})
@@ -245,20 +244,15 @@ def _cost_orders(sold, costing_began, pool, months, notes, market):
                 add("bank", o["cost"] * (USD_INR - market))
             else:
                 add("parts", o["cost"])
-            continue
-        use_old = old_unit if (is_old(o) or avg_new is None) else None
-        if use_old:
-            for k in ("parts", "freight", "bank"):
-                add(k, use_old[k] * o["qty"])
-            est = sum(use_old.values()) * o["qty"]
+        elif o["ym"] in bill_months:
+            notes["covered_by_bills"] += 1
         elif avg_new is not None:
             est = avg_new * o["qty"]
             add("parts", est)
+            add("est", est)
+            add("est_orders", 1)
         else:
             notes["uncosted_orders"] += 1
-            continue
-        add("est", est)
-        add("est_orders", 1)
 
 
 def _expenses(db_path, months):
@@ -288,17 +282,18 @@ def compute(db_path=DB, suppliers_path=SUPPLIERS_DB, market=DEFAULT_MARKET, toda
     notes = {"unpriced_orders": 0, "invoices_without_inr": 0, "uncosted_orders": 0,
              "market_rate": market, "gst_rate": GST_RATE}
     errors = []
-    sold, costing_began = [], None
-    pool = {"parts": 0.0, "freight": 0.0, "bank": 0.0}
+    sold, bill_months = [], set()
     try:
-        sold, costing_began = _sold_orders(db_path, notes)
+        sold = _sold_orders(db_path, notes)
     except sqlite3.Error as e:
         errors.append(f"orders: {e}")
+    first_ym = min((o["ym"] for o in sold), default=None)
+    notes["first_month"] = first_ym
     try:
-        pool = _invoices(suppliers_path, months, notes, market)
+        bill_months = _invoices(suppliers_path, months, notes, market, first_ym)
     except sqlite3.Error as e:
         errors.append(f"invoices: {e}")
-    _cost_orders(sold, costing_began, pool, months, notes, market)
+    _cost_orders(sold, bill_months, months, notes, market)
     expenses = []
     try:
         expenses = _expenses(db_path, months)
@@ -321,6 +316,7 @@ def compute(db_path=DB, suppliers_path=SUPPLIERS_DB, market=DEFAULT_MARKET, toda
                         "parts": round(m["parts"], 2), "freight": round(m["freight"], 2),
                         "bank": round(m["bank"], 2), "cogs": round(cogs, 2),
                         "est": round(m["est"], 2), "est_orders": m["est_orders"],
+                        "bills": round(m["bills"], 2),
                         "gross": round(gross, 2),
                         "exp": {k: round(v, 2) for k, v in m["exp"].items()},
                         "ch": {src: {k: round(v, 2) for k, v in c.items()}
@@ -430,7 +426,7 @@ PAGE_JS = r"""
     o.cogs=o.parts+o.freight+o.bank;o.gross=o.revenue-o.cogs;o.net=o.gross;
     return o;
   }
-  var NUM=['orders','rev_web','rev_direct','revenue','parts','freight','bank','cogs','est','est_orders','gross','selling','opex','net'];
+  var NUM=['orders','rev_web','rev_direct','revenue','parts','freight','bank','cogs','est','est_orders','bills','gross','selling','opex','net'];
   function bucketOf(ym){
     var y=+ym.slice(0,4), mo=+ym.slice(5,7);
     if(V.g==='q'){var q=Math.floor((mo-1)/3);
@@ -470,10 +466,10 @@ PAGE_JS = r"""
     if(D.notes.unpriced_orders) warn.push(D.notes.unpriced_orders+' order(s) have no price and are not in revenue — add the price on the order form.');
     if(D.notes.invoices_without_inr) warn.push(D.notes.invoices_without_inr+' supplier invoice(s) have no rupee amount yet, so their bank cost is missing.');
     if(D.notes.uncosted_orders) warn.push(D.notes.uncosted_orders+' order(s) carry no cost at all — there is no supplier cost and nothing to average from yet.');
-    if(D.notes.unallocated_pool) warn.push(inr(D.notes.unallocated_pool)+' of old supplier invoices is not in this statement: '+(D.notes.pool_spread_over?'only '+D.notes.pool_spread_over+' watch(es) sold in that period without a cost, too few to carry it, so they take the newer average.':'every order from that period already has its own cost.'));
+    if(D.notes.bills_before_records) warn.push(inr(D.notes.bills_before_records)+' of China supplier bills dated before '+(D.notes.first_month?monthLabel(D.notes.first_month):'the first sale')+' is not in this statement: order records only begin then, so the sales those bills paid for are not here either.');
     if(D.errors&&D.errors.length) warn.push('Some data could not be read: '+D.errors.join('; '));
     $('warn').innerHTML=warn.map(function(w){return '<div class="pnl-warn">'+esc(w)+'</div>';}).join('');
-    $('chnote').textContent=chan?'Showing one channel. Supplier-bill freight and the expenses you type in are recorded per month, not per order, so this view stops before them.':'';
+    $('chnote').textContent=chan?'Showing one channel. China supplier bills, freight and the expenses you type in are recorded per month, not per order, so this view leaves them out.':'';
 
     if(!ms.length){$('kpis').innerHTML='';$('basis').textContent='';
       $('stmt').innerHTML='<div class="empty" style="padding:22px">'+(all.length?'No months in this range — widen the dates.':'Nothing to report yet — no orders, invoices or expenses.')+'</div>';
@@ -512,8 +508,10 @@ PAGE_JS = r"""
       h+=row('Freight & customs',ms,function(m){return m.freight;},{cost:1});
     if(!chan||sum(ms,function(m){return m.bank;}))
       h+=row('Bank FX & transfer',ms,function(m){return m.bank;},{cost:1});
+    if(!chan&&sum(ms,function(m){return m.bills;}))
+      h+=row('of the cost lines above, from China supplier bills',ms,function(m){return m.bills;},{cost:1,cls:'sub'});
     if(sum(ms,function(m){return m.est;}))
-      h+=row('of the cost lines above, estimated from averages',ms,function(m){return m.est;},{cost:1,cls:'sub'});
+      h+=row('of the cost lines above, estimated from an average',ms,function(m){return m.est;},{cost:1,cls:'sub'});
     h+=row(chan?'Profit before freight & expenses':'Gross profit',ms,function(m){return m.gross;},{cls:'tot'});
     h+=pctRow(chan?'Margin':'Gross margin',ms,function(m){return m.gross;});
     if(!chan){
@@ -531,11 +529,9 @@ PAGE_JS = r"""
     }
     $('stmt').innerHTML=h+'</tbody></table>';
     var n=D.notes, est=sum(ms,function(m){return m.est_orders;}), basis=[];
-    if(est){
-      if(n.avg_old_unit!=null) basis.push(inr(n.avg_old_unit)+' a watch'+(n.costing_began?' before '+n.costing_began:'')+' (old supplier invoices spread over the watches sold)');
-      if(n.avg_new_unit!=null) basis.push(inr(n.avg_new_unit)+' a watch'+(n.costing_began&&n.avg_old_unit!=null?' since':'')+' (average of the builds that have a supplier cost)');
-      $('basis').textContent=est+' of the '+orders+' order(s) shown have no supplier cost of their own and use an average: '+basis.join('; ')+'.';
-    } else $('basis').textContent='';
+    if(est) basis.push(est+' of the '+orders+' order(s) shown have no supplier cost and fall in a month with no China bill, so they use '+inr(n.avg_new_unit)+' a watch, the average of the builds that have a cost.');
+    if(n.covered_by_bills) basis.push(n.covered_by_bills+' order(s) across all time have no cost of their own but fall in a month with a China supplier bill; that bill is counted as their cost.');
+    $('basis').textContent=basis.join(' ');
     var sc=$('stmt');sc.scrollLeft=sc.scrollWidth;
     renderExpenses();
   }
@@ -667,7 +663,7 @@ def build():
     <section><h2>Statement</h2><div class="panel tscroll" id="stmt"><div class="empty" style="padding:22px">Loading…</div></div>
       <p class="pnl-note" id="chnote"></p>
       <p class="pnl-note" id="basis"></p>
-      <p class="pnl-note">Each sale carries its cost in the month it sold. A cost entered in dollars is valued at ₹{DEFAULT_MARKET:.0f}/USD, and what the bank charged above that (up to ₹{USD_INR:.0f}) is the Bank FX line. The GST switch treats every sale as GST-inclusive.</p>
+      <p class="pnl-note">A build with a supplier cost carries it in the month the watch sold. A China supplier bill is counted whole in the month it is dated, whether those watches have sold yet or not. A cost in dollars is valued at ₹{DEFAULT_MARKET:.0f}/USD, and what the bank charged above that (up to ₹{USD_INR:.0f}) is the Bank FX line. The GST switch treats every sale as GST-inclusive.</p>
     </section>
     <section><h2>Add an expense</h2>
       <form class="panel xform" id="xform">
