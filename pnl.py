@@ -95,7 +95,7 @@ def _cols(conn, table):
 def _blank():
     return {"rev_web": 0.0, "rev_direct": 0.0, "orders": 0,
             "parts": 0.0, "freight": 0.0, "bank": 0.0,
-            "est": 0.0, "est_orders": 0, "bills": 0.0, "ch": {},
+            "est": 0.0, "est_orders": 0, "bills": 0.0, "received": 0.0, "ch": {},
             "exp": {k: 0.0 for k, _, _ in CATEGORIES}}
 
 
@@ -111,7 +111,11 @@ def _month_range(first, last):
 
 
 def _sold_orders(db_path, notes):
-    """Orders that count as sales."""
+    """Orders that count as sales, by the same rule as Home and Orders
+    (order_metrics: no cancelled, Shopify-cancelled, refunded/voided, stock
+    or hidden orders), valued at the order's own sale total where staff set
+    one, else price x quantity. Each carries what has been received for it:
+    what Shopify collected plus the payments entered on the order."""
     conn = sqlite3.connect(db_path, timeout=5)
     try:
         cols = _cols(conn, "orders")
@@ -120,29 +124,42 @@ def _sold_orders(db_path, notes):
 
         def col(name, default):
             return name if name in cols else default
+        has_receipts = bool(_cols(conn, "order_customer_receipts"))
+        receipts = ("(SELECT COALESCE(SUM(amount_paise),0) FROM order_customer_receipts r "
+                    "WHERE r.order_id=orders.id)") if has_receipts else "0"
         rows = conn.execute(
             f"SELECT received_at, LOWER(COALESCE({col('source', chr(39) * 2)},'')), price_inr, "
             f"COALESCE(quantity,1), LOWER(COALESCE(status,'')), "
             f"LOWER(COALESCE({col('financial_status', chr(39) * 2)},'')), "
             f"COALESCE({col('is_stock', '0')},0), {col('supplier_cost', 'NULL')}, "
-            f"UPPER(COALESCE({col('supplier_cost_ccy', 'NULL')},'USD')) "
-            "FROM orders WHERE received_at IS NOT NULL").fetchall()
+            f"UPPER(COALESCE({col('supplier_cost_ccy', 'NULL')},'USD')), "
+            f"COALESCE({col('local_hidden', '0')},0), "
+            f"NULLIF(TRIM(COALESCE({col('shopify_cancelled_at', 'NULL')},'')),''), "
+            f"{col('sale_total_paise', 'NULL')}, COALESCE({col('shopify_collected_paise', '0')},0), "
+            f"{receipts} FROM orders WHERE received_at IS NOT NULL").fetchall()
     finally:
         conn.close()
     sold = []
-    for when, source, price, qty, status, fin_status, is_stock, cost, ccy in rows:
+    for (when, source, price, qty, status, fin_status, is_stock, cost, ccy,
+         hidden, shop_cancelled, sale_total, collected, entered) in rows:
         if len(when or "") < 7:
             continue
-        if is_stock or status == "cancelled" or fin_status in DEAD_FINANCIAL:
+        if (is_stock or hidden or shop_cancelled or status == "cancelled"
+                or fin_status in DEAD_FINANCIAL):
             continue
-        if price is None:
+        qty = max(int(qty or 1), 1)
+        if sale_total is not None:
+            revenue = sale_total / 100.0
+        elif price is not None:
+            revenue = float(price) * qty
+        else:
             # A sale with no price typed in. Counting it as zero would quietly
             # understate the month, so it is reported rather than hidden.
             notes["unpriced_orders"] += 1
             continue
-        qty = max(int(qty or 1), 1)
         sold.append({"when": when, "ym": when[:7], "web": source == "website", "src": source.strip(),
-                     "revenue": float(price) * qty, "qty": qty, "maker": "",
+                     "revenue": revenue, "qty": qty, "maker": "",
+                     "received": (collected + entered) / 100.0,
                      "cost": None if cost is None else float(cost), "ccy": ccy})
     return sold
 
@@ -173,6 +190,7 @@ def _airtable_orders(notes, path=AIRTABLE_ORDERS):
         src = (o.get("source") or "").split(",")[0].strip().lower()
         sold.append({"when": when, "ym": when[:7], "web": False, "src": src,
                      "revenue": float(o["price_inr"]), "qty": 1,
+                     "received": float(o.get("received_inr") or 0),
                      "maker": (o.get("maker") or "").strip().lower(),
                      "cost": None, "ccy": "INR"})
     notes["airtable_orders"] = len(sold)
@@ -266,7 +284,7 @@ def _cost_orders(sold, months, notes, market):
         # the page can filter by channel. Only what belongs to an order is
         # split; supplier bills and typed expenses are per month.
         c = m["ch"].setdefault(o["src"], {"orders": 0, "revenue": 0.0, "parts": 0.0,
-                                          "freight": 0.0, "bank": 0.0,
+                                          "freight": 0.0, "bank": 0.0, "received": 0.0,
                                           "est": 0.0, "est_orders": 0})
 
         def add(key, amount):
@@ -275,6 +293,9 @@ def _cost_orders(sold, months, notes, market):
         m["rev_web" if o["web"] else "rev_direct"] += o["revenue"]
         c["revenue"] += o["revenue"]
         add("orders", 1)
+        # Money that came in for this sale, booked in the month it sold (no
+        # payment dates are recorded for Shopify or Airtable payments).
+        add("received", o.get("received", 0.0))
         if o["cost"] is not None:
             if o["ccy"] == "USD":
                 add("parts", o["cost"] * market)
@@ -358,7 +379,7 @@ def compute(db_path=DB, suppliers_path=SUPPLIERS_DB, market=DEFAULT_MARKET, toda
                         "parts": round(m["parts"], 2), "freight": round(m["freight"], 2),
                         "bank": round(m["bank"], 2), "cogs": round(cogs, 2),
                         "est": round(m["est"], 2), "est_orders": m["est_orders"],
-                        "bills": round(m["bills"], 2),
+                        "bills": round(m["bills"], 2), "received": round(m["received"], 2),
                         "gross": round(gross, 2),
                         "exp": {k: round(v, 2) for k, v in m["exp"].items()},
                         "ch": {src: {k: round(v, 2) for k, v in c.items()}
@@ -457,7 +478,7 @@ PAGE_JS = r"""
       return all.filter(function(m){return m.month>=a&&m.month<=b;});}
     return all.slice(-(+V.p||12));
   }
-  var PER_ORDER=['orders','revenue','parts','freight','bank','est','est_orders'];
+  var PER_ORDER=['orders','revenue','parts','freight','bank','est','est_orders','received'];
   function view(m){
     if(!V.ch) return m;
     var o={month:m.month,rev_web:0,rev_direct:0,selling:0,opex:0,exp:{}};
@@ -468,7 +489,7 @@ PAGE_JS = r"""
     o.cogs=o.parts+o.freight+o.bank;o.gross=o.revenue-o.cogs;o.net=o.gross;
     return o;
   }
-  var NUM=['orders','rev_web','rev_direct','revenue','parts','freight','bank','cogs','est','est_orders','bills','gross','selling','opex','net'];
+  var NUM=['orders','rev_web','rev_direct','revenue','parts','freight','bank','cogs','est','est_orders','bills','received','gross','selling','opex','net'];
   function bucketOf(ym){
     var y=+ym.slice(0,4), mo=+ym.slice(5,7);
     if(V.g==='q'){var q=Math.floor((mo-1)/3);
@@ -528,7 +549,8 @@ PAGE_JS = r"""
     var first=sel[0].month, lastSel=sel[sel.length-1].month;
     var span=(first===lastSel?monthLabel(first):monthLabel(first)+' – '+monthLabel(lastSel));
     var cur=view(sel[sel.length-1]), isNow=lastSel===all[all.length-1].month;
-    var cards=[['Revenue',inr(rev),span+' · '+orders+' orders']];
+    var got=sum(ms,function(m){return m.received||0;});
+    var cards=[['Revenue',inr(rev),span+' · '+orders+' orders · '+inr(got)+' received']];
     if(chan) cards.push(['Builds & parts',inr(sum(ms,function(m){return m.cogs;})),pct(sum(ms,function(m){return m.cogs;}),rev)+' of revenue'],
       ['Profit before freight & expenses',inr(gross),pct(gross,rev)+' of revenue']);
     else cards.push(['Gross profit',inr(gross),pct(gross,rev)+' of revenue'],
@@ -545,6 +567,8 @@ PAGE_JS = r"""
       h+=row('Website',ms,function(m){return m.rev_web;},{cls:'sub'});
       h+=row('Direct (form, WhatsApp, Instagram, Airtable list)',ms,function(m){return m.rev_direct;},{cls:'sub'});
     }
+    h+=row('Money received so far',ms,function(m){return m.received||0;},{cls:'sub'});
+    h+=row('Not yet received or not recorded',ms,function(m){return m.revenue-(m.received||0);},{cls:'sub'});
     h+='<tr class="pct"><td>Orders</td>'+ms.map(function(m){return '<td class="n num">'+m.orders+'</td>';}).join('')+
       '<td class="n num sum">'+orders+'</td></tr>';
     h+=row('Builds & parts',ms,function(m){return m.parts;},{cost:1});
@@ -575,6 +599,7 @@ PAGE_JS = r"""
     var n=D.notes, est=sum(ms,function(m){return m.est_orders;}), basis=[];
     if(est) basis.push(est+' of the '+orders+' order(s) shown have no build bill yet, so they use '+inr(n.avg_new_unit)+' a watch, the average of the builds already billed. The real figure replaces it when the bill is entered.');
     if(n.airtable_orders) basis.push(n.airtable_orders+' sale(s) from March to May 2026 come from the Airtable order list (copied '+(n.airtable_pulled_at||'')+'); '+(n.made_by_nancy||0)+' of them were made by Nancy, so her bills are their cost and no average is added.');
+    basis.push('Money received counts what Shopify collected, the payments entered on an order in Labs OS, and the advance and balance written in the Airtable list, each in the month the order was placed. Cash on delivery paid to the courier and payments never entered do not show, so "not yet received" also holds money that came in but was not recorded.');
     $('basis').textContent=basis.join(' ');
     var sc=$('stmt');sc.scrollLeft=sc.scrollWidth;
     renderExpenses();
