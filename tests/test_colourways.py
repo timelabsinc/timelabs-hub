@@ -431,6 +431,141 @@ class CodeSwapTests(unittest.TestCase):
         self.assertFalse(self.out["nowatch_written"])
 
 
+class CutoutSwapTests(unittest.TestCase):
+    """A premium dial cutout (9 Dec): a PNG with a transparent backdrop,
+    centre hole and date window, drawn off-centre in its canvas and squashed
+    4% across, as the real cutouts are a little. Its minute-dot track must
+    land at TRACK_AT of the watch's dial radius round the pivot, nothing of
+    its backdrop (magenta here) may show, and a job whose dial.json names a
+    sheet dial with a cutout-<n>.png beside it must take the cutout."""
+
+    SCRIPT = textwrap.dedent(r"""
+        import json, math, os, shutil, sys
+        import numpy as np
+        from PIL import Image, ImageDraw
+        sys.path.insert(0, "/root/ops-dashboard")
+        import colourways_swap as SW
+        tmp = sys.argv[1]
+        out = {}
+        # the watch: a navy dial r 250 at (450, 480), steel bars and hands
+        im = Image.new("RGB", (900, 975), (248, 249, 244))
+        d = ImageDraw.Draw(im)
+        d.rectangle([380, 0, 520, 975], fill=(170, 170, 172))
+        d.ellipse([170, 200, 730, 760], fill=(150, 150, 155))
+        d.ellipse([200, 230, 700, 730], fill=(22, 34, 92))
+        for k in range(12):
+            a = k * np.pi / 6
+            d.polygon([(450 + r * np.sin(a) + w * np.cos(a), 480 - r * np.cos(a) + w * np.sin(a))
+                       for (r, w) in ((170, 9), (230, 9), (230, -9), (170, -9))], fill=(236, 236, 238))
+        d.line([(450, 480), (450, 330)], fill=(236, 236, 238), width=14)
+        d.line([(450, 480), (590, 560)], fill=(236, 236, 238), width=10)
+        d.ellipse([435, 465, 465, 495], fill=(236, 236, 238))
+        im.save(os.path.join(tmp, "watch.jpg"), quality=95)
+        # the cutout: emerald face, squashed 4% across, centred at (590, 610)
+        # in a 1200 px canvas; backdrop, hole and window magenta and clear
+        W_, cx, cy, sx = 1200, 590.0, 610.0, 0.96
+        rgb = Image.new("RGB", (W_, W_), (255, 0, 255))
+        alpha = Image.new("L", (W_, W_), 0)
+        dr, da = ImageDraw.Draw(rgb), ImageDraw.Draw(alpha)
+        def at(r, deg):                       # deg clockwise from 12
+            t = math.radians(deg)
+            return cx + sx * r * math.sin(t), cy - r * math.cos(t)
+        def blob(r, deg, rad, fill):
+            x, y = at(r, deg)
+            dr.ellipse([x - sx * rad, y - rad, x + sx * rad, y + rad], fill=fill)
+        dr.ellipse([cx - sx * 560, cy - 560, cx + sx * 560, cy + 560], fill=(20, 110, 50))
+        da.ellipse([cx - sx * 560, cy - 560, cx + sx * 560, cy + 560], fill=255)
+        for k in range(60):
+            if k % 5:
+                blob(470, 6 * k, 5, (245, 245, 245))          # minute dots
+        for k in range(12):
+            if k != 3:
+                dr.polygon([at(r, 30 * k + w) for r, w in ((300, -2.5), (420, -1.2), (420, 1.2), (300, 2.5))],
+                           fill=(235, 235, 235))              # hour marks
+        wx, wy = at(400, 90)
+        dr.rectangle([wx - 45, wy - 32, wx + 45, wy + 32], fill=(230, 230, 230))   # window frame
+        for draw, fill in ((dr, (255, 0, 255)), (da, 0)):
+            draw.rectangle([wx - 33, wy - 22, wx + 33, wy + 22], fill=fill)          # clear window
+            draw.ellipse([cx - 40, cy - 40, cx + 40, cy + 40], fill=fill)           # clear centre hole
+        Image.merge("RGBA", (*rgb.split(), alpha)).save(os.path.join(tmp, "cutout.png"))
+        res = os.path.join(tmp, "out.jpg")
+        out["direct"] = SW.swap(os.path.join(tmp, "watch.jpg"), os.path.join(tmp, "cutout.png"),
+                                {"cutout": True}, res)
+        if out["direct"].get("ok"):
+            a = np.asarray(Image.open(res).convert("RGB")).astype(int)
+            mag = (a[..., 0] > 200) & (a[..., 1] < 90) & (a[..., 2] > 200)
+            out["magenta_px"] = int(mag.sum())
+            rr = out["direct"]["dial_circle"]["r"]
+            tr = SW.TRACK_AT * rr
+            # minute 1 (6 deg): a bright dot at the track radius, the face inside it
+            t = math.radians(6)
+            box = a[int(480 - tr * math.cos(t)) - 3:int(480 - tr * math.cos(t)) + 4,
+                    int(450 + tr * math.sin(t)) - 3:int(450 + tr * math.sin(t)) + 4]
+            out["dot_max"] = int(box.min(-1).max())
+            out["face_px"] = a[int(480 - 0.8 * tr * math.cos(t)), int(450 + 0.8 * tr * math.sin(t))].tolist()
+            out["hand_px"] = a[400, 450].tolist()
+        # through a job folder, as the server calls it
+        job = os.path.join(tmp, "jobs", "7")
+        os.makedirs(job)
+        Image.new("RGB", (400, 400), (128, 126, 122)).save(os.path.join(job, "sheet.jpg"))
+        SW.CUTOUT_ROOT = os.path.join(tmp, "sheets")
+        os.makedirs(os.path.join(SW.CUTOUT_ROOT, "1"))
+        shutil.copyfile(os.path.join(tmp, "cutout.png"), os.path.join(SW.CUTOUT_ROOT, "1", "cutout-4.png"))
+        for n in (5, 4):                      # dial 5 has no cutout; dial 4 does, and stays
+            with open(os.path.join(job, "dial.json"), "w") as fh:
+                json.dump({"sheet_id": 1, "n": n, "file": "dial-%d.jpg" % n,
+                           "fx": 0.5, "fy": 0.5, "fr": 0.2}, fh)
+            out["path_%d" % n] = SW._cutout_path(os.path.join(job, "sheet.jpg"), {"fx": 0.5})
+        out["via_job"] = SW.swap(os.path.join(tmp, "watch.jpg"), os.path.join(job, "sheet.jpg"),
+                                 {"fx": 0.5, "fy": 0.5, "fr": 0.2}, os.path.join(tmp, "out2.jpg"))
+        out["root"] = SW.CUTOUT_ROOT
+        print(json.dumps(out))
+    """)
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        script = os.path.join(cls.tmp.name, "probe.py")
+        with open(script, "w") as fh:
+            fh.write(cls.SCRIPT)
+        proc = subprocess.run([IMAGING_PY, script, cls.tmp.name],
+                              capture_output=True, text=True, timeout=300)
+        if proc.returncode != 0:
+            raise AssertionError(proc.stderr[-2000:])
+        cls.out = json.loads(proc.stdout.strip().splitlines()[-1])
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_the_cutout_goes_in_sized_by_its_track(self):
+        rep = self.out["direct"]
+        self.assertTrue(rep.get("ok"), rep)
+        ld = rep["loose_dial"]
+        self.assertEqual(ld["how"], "cutout")
+        self.assertGreaterEqual(ld["dots"], 40)
+        self.assertAlmostEqual(ld["squash"], 1 / 0.96, delta=0.01)
+        self.assertLess(abs(ld["turn"]), 1.5)
+        self.assertTrue(ld["window"])
+        self.assertGreater(self.out["dot_max"], 180)        # a dot where the track should be
+        r, g, b = self.out["face_px"]
+        self.assertGreater(g, r + 30)                       # emerald face inside it
+        self.assertGreater(g, b + 20)
+
+    def test_nothing_of_the_backdrop_shows_and_the_rest_stays(self):
+        rep = self.out["direct"]
+        self.assertEqual(self.out["magenta_px"], 0)
+        self.assertEqual(rep["outside_changed_px"], 0)
+        self.assertGreater(min(self.out["hand_px"]), 200)   # the hour hand, kept
+
+    def test_a_job_takes_its_dials_cutout_when_there_is_one(self):
+        self.assertIsNone(self.out["path_5"])               # no cutout: the sheet photo's crop
+        self.assertEqual(self.out["path_4"], os.path.join(self.out["root"], "1", "cutout-4.png"))
+        rep = self.out["via_job"]
+        self.assertTrue(rep.get("ok"), rep)
+        self.assertEqual(rep["loose_dial"]["how"], "cutout")
+
+
 class QueueTests(unittest.TestCase):
     """The batch queue on a throwaway database: one row per picture, oldest
     first, nothing written when a batch is refused, and a restart that only

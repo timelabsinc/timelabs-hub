@@ -34,10 +34,11 @@ When it says no, in plain words, rather than making a bad picture:
 """
 import json
 import math
+import os
 import time
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 from scipy import ndimage as ndi
 
 import colourways_geom as G
@@ -68,6 +69,15 @@ HOLLOW_SPREAD = 0.2
 # photos, 0.110 on a 554 px upload whose hands cross its logo.
 MIN_HANDS_REACH = 0.4
 MAX_HANDS_SHARE = 0.2
+# Premium cutouts (9 Dec). Where the cutout's minute-dot track goes, as a
+# share of the visible dial radius, centred on the hands' pivot: measured on
+# the four photos that carry this same dial (SEIJUST Geometric Black 0.855,
+# Blue 0.858, Green 0.859, the Presage-dial upload 0.863).
+TRACK_AT = 0.858
+# The fewest minute dots a cutout's track is trusted on (the six: 41 to 46).
+CUTOUT_MIN_DOTS = 24
+# A cutout is square to the page; a turn read past this is a misread.
+CUTOUT_MAX_TURN = 8.0
 LUM = np.array([0.2126, 0.7152, 0.0722], np.float32)
 
 
@@ -567,6 +577,161 @@ def prepare_loose(sheet_arr, circle):
             "opening": opening, "rect": {k: v for k, v in rec.items() if k != "px"},
             "hole_r": round(rh / R, 3)}
 
+
+def _solid_edge(al, c, R, n=720, start=1.05):
+    """How far the cutout's face reaches on each ray from c, in px: where its
+    transparency starts, a little inside, smoothed round the circle."""
+    ang = np.linspace(0, 2 * np.pi, n, endpoint=False)
+    rs = np.arange(start * R, 1.6 * R, 0.5)
+    X = c + np.outer(np.cos(ang), rs)
+    Y = c - np.outer(np.sin(ang), rs)
+    v = ndi.map_coordinates(al, [Y, X], order=1, cval=0.0)
+    off = v < 0.95
+    first = np.where(off.any(1), off.argmax(1), len(rs) - 1)
+    edge = rs[first] - 1.5
+    # a median round the circle: a chip or a stray pixel on one ray is not the edge
+    edge = ndi.median_filter(edge, size=9, mode="wrap")
+    return ang, edge
+
+
+def prepare_cutout(path, target_r):
+    """A premium cutout (a dial shot square-on, cut out on a transparent
+    backdrop) as a loose dial whose minute-dot track is target_r px across
+    from its centre. The track is the yardstick rather than the cutout's
+    outline: the outlines of the 9 Dec cutouts differ in size (track 443 to
+    504 px) and some are squashed a little (Navy 2.9%), and their centre
+    holes sit 4 to 6 px off the track's centre. So the track's ellipse is
+    found, made a circle of radius target_r, and everything else follows it.
+    Shrinking happens once, with a proper filter, so fine guilloché does not
+    shimmer. Returns the same dict as prepare_loose, or None."""
+    src = Image.open(path)
+    im = ImageOps.exif_transpose(src).convert("RGBA")
+    a = np.asarray(im).astype(np.float32)
+    al = a[..., 3] / 255.0
+    rgb_ = np.asarray(C._to_srgb(src, im.convert("RGB"))).astype(np.float32)
+    disc = ndi.binary_fill_holes(al > 0.5)
+    if disc.sum() < 2000:
+        return None
+    ys, xs = np.nonzero(disc)
+    cx, cy = float(xs.mean()), float(ys.mean())
+    Ra = math.sqrt(disc.sum() / math.pi)
+    g = C._lum(rgb_)
+    best = None
+    for px_, py_ in G._track_points(g, cx, cy, Ra):
+        res = G.ransac_ellipse(px_, py_, 0.7 * Ra, 1.0 * Ra, tol=0.006, iters=1500)
+        if res and (best is None or res[1] > best[1]):
+            best = res
+    if best is None or best[1] < CUTOUT_MIN_DOTS:
+        return None
+    x0, y0, A, B, th = best[0]
+    Rt = math.sqrt(A * B)
+
+    # the date window: on a cutout whose window was cut out too, the hole
+    # itself (taken before any filling); else found by its frame below
+    win = None
+    holes = disc & (al < 0.5)
+    lab_, k = ndi.label(holes)
+    for i, sl in enumerate(ndi.find_objects(lab_), start=1):
+        comp = lab_[sl] == i
+        area = float(comp.sum())
+        hy, hx = ndi.center_of_mass(comp)
+        r = math.hypot(hx + sl[1].start - x0, hy + sl[0].start - y0) / Rt
+        if 0.5 <= r <= 0.95 and 0.003 * math.pi * Rt * Rt <= area <= 0.03 * math.pi * Rt * Rt:
+            win = lab_ == i
+
+    # see-through pixels (outside the face, the centre hole, the window) take
+    # the colour of the nearest solid pixel: nothing from the backdrop
+    solid = al > 0.95
+    if not solid.all():
+        _, (iy, ix) = ndi.distance_transform_edt(~solid, return_indices=True)
+        rgb_ = rgb_[iy, ix]
+    # the centre hole and the thin dark bevel round it take the dial just
+    # outside them, ray by ray (the watch's own cap sits over the middle):
+    # filled from the nearest pixel they would show as a dark disc
+    cen = holes & (np.hypot(np.arange(a.shape[1])[None, :] - x0, np.arange(a.shape[0])[:, None] - y0) < 0.2 * Rt)
+    lab_c, kc = ndi.label(cen)
+    if kc:
+        sizes = ndi.sum(cen, lab_c, range(1, kc + 1))
+        big = lab_c == 1 + int(np.argmax(sizes))
+        hcy, hcx = ndi.center_of_mass(big)
+        rim = math.sqrt(big.sum() / math.pi) + max(4.0, 0.01 * Rt)
+        reg = np.hypot(np.arange(a.shape[1])[None, :] - hcx, np.arange(a.shape[0])[:, None] - hcy) < rim
+        ry_, rx_ = np.nonzero(reg)
+        ang = np.arctan2(ry_ - hcy, rx_ - hcx)
+        for ch in range(3):
+            vals = [ndi.map_coordinates(rgb_[..., ch], [hcy + (rim + dr) * np.sin(ang), hcx + (rim + dr) * np.cos(ang)], order=1)
+                    for dr in (2.0, 5.0, 8.0, 11.0)]
+            rgb_[ry_, rx_, ch] = np.median(vals, axis=0)
+        sm = ndi.gaussian_filter(rgb_, (2.0, 2.0, 0))
+        rgb_ = np.where(ndi.binary_dilation(reg, iterations=2)[..., None], sm, rgb_)
+
+    # shrink once, filtered, to about the size needed
+    f = min(1.0, target_r / Rt)
+    if f < 1.0:
+        Hs, Ws = rgb_.shape[:2]
+        size = (max(1, round(Ws * f)), max(1, round(Hs * f)))
+        small = Image.fromarray(rgb_.clip(0, 255).round().astype(np.uint8)).resize(size, Image.LANCZOS)
+        rgb_ = np.asarray(small).astype(np.float32)
+        fx_, fy_ = size[0] / Ws, size[1] / Hs
+        al = np.asarray(Image.fromarray((al * 255).round().astype(np.uint8)).resize(size, Image.BILINEAR)).astype(np.float32) / 255.0
+        if win is not None:
+            win = np.asarray(Image.fromarray(win.astype(np.uint8) * 255).resize(size, Image.BILINEAR)) > 127
+    else:
+        fx_ = fy_ = 1.0
+
+    # the track's ellipse made a circle of radius target_r round c
+    n = 2 * int(math.ceil(1.32 * target_r)) + 1
+    c = (n - 1) / 2
+    yy, xx = np.mgrid[:n, :n].astype(np.float64)
+    u, v = (xx - c) / target_r, (yy - c) / target_r
+    ct, st = math.cos(th), math.sin(th)
+    up, vp = u * ct + v * st, -u * st + v * ct
+    sx = (x0 + A * up * ct - B * vp * st + 0.5) * fx_ - 0.5
+    sy = (y0 + A * up * st + B * vp * ct + 0.5) * fy_ - 0.5
+    px = np.stack([ndi.map_coordinates(rgb_[..., ch], [sy, sx], order=3, mode="nearest")
+                   for ch in range(3)], -1).clip(0, 255)
+    alc = ndi.map_coordinates(al, [sy, sx], order=1, cval=0.0)
+
+    # past the face's edge (only seen where the watch's opening sits off the
+    # pivot): the face mirrored back across its edge, so its grain carries on
+    ang_e, edge = _solid_edge(alc, c, target_r)
+    rr_ = np.hypot(xx - c, yy - c)
+    th_ = np.mod(np.arctan2(-(yy - c), xx - c), 2 * np.pi)
+    E = np.interp(th_, np.r_[ang_e, 2 * np.pi], np.r_[edge, edge[0]])
+    out = rr_ > E
+    if out.any():
+        rm = np.maximum(2 * E[out] - rr_[out], 0.5 * E[out])
+        mx = c + rm * np.cos(th_[out])
+        my = c - rm * np.sin(th_[out])
+        for ch in range(3):
+            px[..., ch][out] = ndi.map_coordinates(px[..., ch], [my, mx], order=1)
+
+    opening = None
+    if win is not None:
+        opening = ndi.map_coordinates(win.astype(np.float32), [sy, sx], order=1) > 0.5
+    else:
+        rho = rr_ / target_r
+        op = G.find_opening(lab(px), rho * 0.9, target_r / 0.9)
+        if op is not None:
+            opening = op["mask"]
+    if opening is not None:
+        opening = ndi.binary_dilation(opening, iterations=1)
+    op_ang = None
+    if opening is not None:
+        oy, ox = np.nonzero(opening)
+        op_ang = {"ang": math.degrees(math.atan2(-(oy.mean() - c), ox.mean() - c))}
+    turn, strength = G.turn_of(px, target_r, op_ang)
+    # a cutout is square to the page: a reading far off upright is a misread
+    if abs(turn) > CUTOUT_MAX_TURN:
+        turn = 0.0
+    return {"px": px, "R": float(target_r), "c": c, "turn": turn, "turn_strength": strength,
+            "foreign_px": 0, "opening": opening,
+            "rect": {"how": "cutout", "track_px": round(Rt, 1),
+                     "squash": round(max(A, B) / min(A, B), 4), "dots": int(best[1]),
+                     "shrunk": round(f, 3)},
+            "hole_r": 0.0}
+
+
 # --------------------------------------------------------------- the hands
 def _across(pol, rs, dth):
     """pol[theta, r]: the length in pixels of the run along the circle (at
@@ -884,6 +1049,33 @@ def _edge_k(M, near, R):
     return np.where(dn > 0, 1 - dn, (1 - up) * np.minimum(lb / ls, 1.0))
 
 
+def _matte(b_lin, s_old, fg, part, R):
+    """The edge of a kept part (a hand, the logo) unmixed against its own
+    colour just inside it and the old dial's own colour just outside it:
+    b = (1 - k) F + k B. Next to a dark facet F is dark too, so the facet is
+    not mistaken for dial; next to a bright one the old dial's dark rim round
+    it comes out. Returns k, where it could be read, and B."""
+    core = ndi.binary_erosion(fg, iterations=1)
+    band = ndi.binary_dilation(fg, iterations=2) & ~core
+    sig = max(1.0, R / 250)
+
+    def local_mean(mask, sigma):
+        w = ndi.gaussian_filter(mask.astype(np.float32), sigma)
+        m = np.stack([ndi.gaussian_filter(b_lin[..., ch] * mask, sigma) for ch in range(3)], -1)
+        return m / np.maximum(w, 1e-6)[..., None], w
+
+    F, wF = local_mean(core, sig)
+    plain = ~ndi.binary_dilation(fg | part, iterations=2)
+    B, wB = local_mean(plain, 2 * sig)
+    B = np.where((wB > 0.05)[..., None], B, s_old)
+    d = F - B
+    dd = (d * d).sum(-1)
+    k = np.clip(((F - b_lin) * d).sum(-1) / np.maximum(dd, 1e-9), 0, 1)
+    # readable only where the part and the dial differ well past JPEG noise
+    ok = band & (wF > 0.05) & (np.sqrt(dd) > 0.04 + 0.25 * np.sqrt((B * B).sum(-1)))
+    return k, ok, B
+
+
 # ----------------------------------------------------------- date and logo
 def _wheel_patch(src, tw, th_):
     """The date wheel scaled into a tw x th_ opening, keeping its proportions."""
@@ -991,9 +1183,12 @@ def _logo(rest, ux_, vy_, R):
     return out, "kept"
 
 # ---------------------------------------------------------------- the swap
-def transplant(base, loose, geo, scale=SCALE):
-    """The loose dial (prepare_loose) into the watch photo (analyse_base).
-    Returns (picture, info, masks for the checks)."""
+def transplant(base, loose, geo, scale=SCALE, concentric=False):
+    """The loose dial (prepare_loose or prepare_cutout) into the watch photo
+    (analyse_base). Returns (picture, info, masks for the checks). With
+    concentric, the loose dial is laid round the pivot at one even scale, as
+    a real dial sits; without, it is stretched ray by ray to meet the visible
+    rim (the sheet dials, whose outer edge is the table)."""
     t0 = time.time()
     (rx, ry, rr), (pvx, pvy) = geo["rim"], geo["pivot"]
     Wb, Hb = base.size
@@ -1042,7 +1237,13 @@ def transplant(base, loose, geo, scale=SCALE):
     Rl, c = loose["R"], loose["c"]
     turn = loose["turn"] - base_turn
     phi = np.arctan2(-qy, qx) + math.radians(turn)
-    rl = rho / scale * Rl
+    if concentric:
+        # where the opening sits off the pivot (a photo a touch off square,
+        # the rehaut standing above the dial), the case simply covers more
+        # of the dial on that side; the dial itself stays round the pivot
+        rl = r / (scale * rr) * Rl
+    else:
+        rl = rho / scale * Rl
     lx = c + rl * np.cos(phi)
     ly = c - rl * np.sin(phi)
     lp = loose["px"]
@@ -1093,8 +1294,16 @@ def transplant(base, loose, geo, scale=SCALE):
     # k by brightness: a grey pixel between white letters on a black dial is
     # mostly dial, where a fixed ratio to the dial would call it part
     k_edge = M["k"] + (1 - M["wc"]) * (_edge_k(M, solid | part, rr) - M["kn"])
-    k = (np.clip(k_edge, 0, 1.5) * (1 - solid_w))[..., None]
-    kept = M["b_lin"] + k * (N_lin - M["s_old"])
+    k = np.clip(k_edge, 0, 1.5) * (1 - solid_w)
+    s_ref = M["s_old"]
+    if concentric:
+        # premium cutouts: hand and logo edges unmixed against their own
+        # colour beside them, so no rim of the old dial is left round them
+        km, ok, Bl = _matte(M["b_lin"], M["s_old"], solid | logo, part, rr)
+        k = np.where(ok, km, k)
+        s_ref = np.where(ok[..., None], Bl, s_ref)
+    k = k[..., None]
+    kept = M["b_lin"] + k * (N_lin - s_ref)
     out_lin = N_lin * (1 - keep_w[..., None]) + kept * keep_w[..., None]
     out = to_srgb(np.maximum(out_lin, 0))
     feather = max(1.0, rr / 300)
@@ -1135,6 +1344,24 @@ def _checks(base, final, geo, maps):
     return {"outside_changed_px": int((differs & ~region).sum()), "hands_kept_pct": kept}
 
 
+CUTOUT_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "colourways", "sheets")
+
+
+def _cutout_path(sheet_path, dial):
+    """The premium cutout for this job's dial, when there is one: dial says
+    so itself, or the job folder's dial.json names a sheet dial that has a
+    cutout-<n>.png beside it. None means the sheet photo's own crop."""
+    if dial.get("cutout"):
+        return sheet_path
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(sheet_path)), "dial.json")) as fh:
+            d = json.load(fh)
+        p = os.path.join(CUTOUT_ROOT, str(int(d["sheet_id"])), "cutout-%d.png" % int(d["n"]))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return p if os.path.exists(p) else None
+
+
 def swap(base_path, sheet_path, dial, out_path):
     """The whole job for one picture. Returns one JSON-ready dict: ok with the
     numbers, or ok False with `why` in plain words."""
@@ -1150,15 +1377,24 @@ def swap(base_path, sheet_path, dial, out_path):
         return {"ok": False, "refused": "no_dial",
                 "why": "No round dial was found in this watch photo. Use a front-on photo "
                        "of the watch, like the store's product photos."}
-    sheet = C._open(sheet_path)
-    W, H = sheet.size
-    circle = {"x": float(dial["fx"]) * W, "y": float(dial["fy"]) * H, "r": float(dial["fr"]) * W}
-    loose = prepare_loose(np.asarray(sheet).astype(np.float32), circle)
-    if loose is None:
-        return {"ok": False, "refused": "no_loose_dial",
-                "why": "The edge of that loose dial could not be traced on the sheet photo. "
-                       "Tap the dial on the sheet again, or use a sharper photo of the dials."}
-    final, info, maps = transplant(base, loose, geo)
+    cutout = _cutout_path(sheet_path, dial)
+    if cutout:
+        loose = prepare_cutout(cutout, TRACK_AT * geo["rim"][2])
+        if loose is None:
+            return {"ok": False, "refused": "no_loose_dial",
+                    "why": "The minute dots round that dial cutout could not be read, so it "
+                           "cannot be sized to this watch. Use a sharper cutout of the dial."}
+        final, info, maps = transplant(base, loose, geo, scale=TRACK_AT, concentric=True)
+    else:
+        sheet = C._open(sheet_path)
+        W, H = sheet.size
+        circle = {"x": float(dial["fx"]) * W, "y": float(dial["fy"]) * H, "r": float(dial["fr"]) * W}
+        loose = prepare_loose(np.asarray(sheet).astype(np.float32), circle)
+        if loose is None:
+            return {"ok": False, "refused": "no_loose_dial",
+                    "why": "The edge of that loose dial could not be traced on the sheet photo. "
+                           "Tap the dial on the sheet again, or use a sharper photo of the dials."}
+        final, info, maps = transplant(base, loose, geo)
     if info["hands_reach"] < MIN_HANDS_REACH or info["hands_share"] > MAX_HANDS_SHARE:
         return {"ok": False, "refused": "no_hands", "info": info,
                 "why": "The hands on this watch could not be told apart from its dial, so "
@@ -1176,6 +1412,8 @@ def swap(base_path, sheet_path, dial, out_path):
                                 "window": loose["opening"] is not None,
                                 "cleaned_px": int(loose["foreign_px"])},
                  "size": list(final.size), "total_seconds": round(time.time() - t0, 2)})
+    if cutout:
+        info["loose_dial"].update({k: rect[k] for k in ("track_px", "squash", "dots", "shrunk")})
     return info
 
 
