@@ -44,6 +44,7 @@ IC = {
     "board": '<rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="8" rx="2"/>'
              '<rect x="3" y="13" width="8" height="8" rx="2"/><rect x="13" y="13" width="8" height="8" rx="2"/>',
     "insights": '<path d="M4 20h16"/><path d="M7 16v-5M12 16V6M17 16v-8"/>',
+    "funnel": '<path d="M3 5h18l-7 8v6l-4-2v-4z"/>',
     "dashboard": '<rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/>'
                  '<rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/>',
     "visits": '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
@@ -92,6 +93,7 @@ TOOLS = [
         ("map", "System map", "How the whole OS fits together — services, health, roadmap.", "/ops/architecture.html", "admin"),
         ("supplier", "Builds", "Production queue for specs, references, stages and supplier batches. No customer details or selling price.", "/ops/supplier.html", "admin"),
         ("insights", "Website insights", "Totals from every website visit: where people drop off, which watches sell, and what to fix first.", "/ops/insights.html", "admin"),
+        ("funnel", "Funnel", "Every step from first sight to an order, month by month: ads against organic, and reported numbers against real ones.", "/ops/funnel.html", "admin"),
         ("visits", "Website visits", "Follow one website visit from start to finish, or find a test visit by its code.", "/ops/visits.html", "admin"),
     ]),
 ]

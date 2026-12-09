@@ -3278,6 +3278,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/pnl":
             self._handle_pnl()
             return
+        if path == "/funnel":
+            self._handle_funnel()
+            return
         if path == "/customers/list":
             self._handle_customers_list()
             return
@@ -7669,6 +7672,21 @@ footer{{margin-top:34px;color:var(--muted);font-size:12.5px;
             return
         import pnl
         self._json(200, pnl.compute(DB, SUPPLIERS_DB))
+
+    def _handle_funnel(self):
+        """The marketing funnel as data, for /ops/funnel.html. Admin only: it
+        is ad spend, sales and conversion in one response. This only reads the
+        cache file and returns at once. funnel_data refreshes a stale file in
+        the background, so a slow Google or Shopify call never holds a request."""
+        if not self._admin_email():
+            self._json(403, {"error": "admins only"})
+            return
+        import funnel_data
+        payload, refreshing = funnel_data.cached()
+        if payload is None:
+            self._json(200, {"empty": True, "refreshing": True})
+            return
+        self._json(200, dict(payload, refreshing=refreshing))
 
     def _handle_pnl_expense(self, action):
         """Add or remove one hand-entered expense, then return the recomputed

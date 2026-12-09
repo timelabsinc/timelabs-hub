@@ -1324,7 +1324,7 @@ def main():
                   "supplier", "access", "architecture", "blog_uploader",
                   "drop_chrome", "reddit", "instagram_audit", "board", "meetings",
                   "studio", "renders", "colourways", "china", "website_insights",
-                  "website_visits", "pnl")
+                  "website_visits", "pnl", "funnel")
     for mod in generators:
         try:
             __import__(mod).build()
