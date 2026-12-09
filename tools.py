@@ -38,6 +38,7 @@ IC = {
     "supplier": '<path d="M21 8l-9-5-9 5v8l9 5 9-5z"/><path d="M3 8l9 5 9-5M12 13v8"/>',
     "renders": '<rect x="3" y="4" width="18" height="14" rx="2"/><path d="m3 14 4.5-4 3.5 3 4-5 6 6"/><circle cx="8.5" cy="8.5" r="1.2"/>',
     "studio": '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="1"/><path d="M12 12V7.5M12 12l3.2 2.4"/>',
+    "pnl": '<path d="M4 20V4"/><path d="M4 20h16"/><path d="M8 16v-4M12 16V8M16 16v-6"/>',
     "reddit": '<circle cx="12" cy="13" r="7"/><circle cx="8.5" cy="13" r="1"/><circle cx="15.5" cy="13" r="1"/><path d="M8.5 16.5c1 .8 2.2 1.2 3.5 1.2s2.5-.4 3.5-1.2"/><path d="M12 6V3M12 3l2.2 1"/>',
     "instagram": '<rect x="4" y="4" width="16" height="16" rx="5"/><circle cx="12" cy="12" r="3.5"/><circle cx="17.2" cy="6.8" r="1"/>',
     "board": '<rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="8" rx="2"/>'
@@ -61,6 +62,7 @@ TOOLS = [
         ("face", "Home", "The live dashboard — sales, funnel, plan, findings.", "/ops/#overview", "live"),
         ("drop", "Drop", "Files &amp; product video — upload, share, organize.", "/drop/", "live"),
         ("ledger", "Ledger", "Costs &amp; margins from your supplier invoices.", "/ops/ledger.html", "live"),
+        ("pnl", "P&amp;L", "Monthly profit &amp; loss — revenue, sourcing cost, expenses, what was left.", "/ops/pnl.html", "live"),
         ("chat", "Command", "Run the business with Hermes — conversations, context and controlled actions.", "/ops/command.html", "live"),
         ("orders", "Order form", "Log an order in seconds — with a photo; syncs to Orders &amp; Customers.", "/ops/order-form.html", "live"),
         ("orders", "China orders", "Build a clear order for the China supplier, send it to her page, and read back her prices.", "/ops/china.html", "live"),

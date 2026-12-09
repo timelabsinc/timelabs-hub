@@ -952,7 +952,8 @@ def _appnav(active="face", drop_ready=False):
 # collective name is "Labs OS" (shown in the footer). One header for every page.
 SECTION_LABEL = {"face": "Home", "drop": "Drop", "ledger": "Ledger",
                  "chat": "Command", "tools": "Tools", "orders": "Orders",
-                 "board": "Board", "meetings": "Meetings", "colourways": "Colourways"}
+                 "board": "Board", "meetings": "Meetings", "colourways": "Colourways",
+                 "pnl": "P&amp;L"}
 
 
 def role_preview_control():
