@@ -43,6 +43,13 @@ from fx_apply import DEFAULT_EFFECTIVE, DEFAULT_MARKET
 DB = "/root/ops-dashboard/data/hermes.db"
 SUPPLIERS_DB = "/root/ops-dashboard/data/suppliers.db"
 OUT = "/var/www/ops/pnl.html"
+# The orders kept in Airtable before Labs OS existed (Mar-May 2026), saved here
+# without names, phones or addresses. Refreshed by hand from Airtable.
+AIRTABLE_ORDERS = "/root/ops-dashboard/data/airtable_orders.json"
+# Sales records start with order 1001 on 6 Mar 2026. Supplier bills dated
+# earlier paid for watches whose sales are not recorded, so neither side of
+# anything before this month is counted.
+RECORDS_BEGIN = "2026-03"
 
 # (key, label, group). "selling" costs scale with orders and sit above the
 # contribution line; "opex" is what the business costs to run regardless.
@@ -135,8 +142,40 @@ def _sold_orders(db_path, notes):
             continue
         qty = max(int(qty or 1), 1)
         sold.append({"when": when, "ym": when[:7], "web": source == "website", "src": source.strip(),
-                     "revenue": float(price) * qty, "qty": qty,
+                     "revenue": float(price) * qty, "qty": qty, "maker": "",
                      "cost": None if cost is None else float(cost), "ccy": ccy})
+    return sold
+
+
+def _airtable_orders(notes, path=AIRTABLE_ORDERS):
+    """The Airtable order list as sales. Disputed orders are left out;
+    archived ones are delivered orders that were tidied away, so they count.
+    An order with no date of its own is put on the day it was entered, which
+    matched the order date for every dated row (owner's go-ahead 2026-12-09)."""
+    import json
+    try:
+        with open(path) as f:
+            snap = json.load(f)
+    except FileNotFoundError:
+        return []
+    notes["airtable_pulled_at"] = snap.get("pulled_at")
+    sold = []
+    for o in snap.get("orders", []):
+        when = str(o.get("date") or "")
+        if len(when) < 7 or o.get("status", "").lower() == "disputed":
+            continue
+        if when[:7] < RECORDS_BEGIN:
+            notes["airtable_before_records"] += 1
+            continue
+        if not o.get("price_inr"):
+            notes["airtable_unpriced"] += 1
+            continue
+        src = (o.get("source") or "").split(",")[0].strip().lower()
+        sold.append({"when": when, "ym": when[:7], "web": False, "src": src,
+                     "revenue": float(o["price_inr"]), "qty": 1,
+                     "maker": (o.get("maker") or "").strip().lower(),
+                     "cost": None, "ccy": "INR"})
+    notes["airtable_orders"] = len(sold)
     return sold
 
 
@@ -210,6 +249,8 @@ def _cost_orders(sold, months, notes, market):
     overlap (the owner, 2026-12-09). So:
 
       the order's own supplier cost, where he has entered one;
+      nothing, for an Airtable order the China supplier (Nancy) made — her
+        bills are counted whole in their months;
       otherwise the average of the builds that do have a cost, standing in
         for the bill he has not written yet. Working out a true cost per
         watch is not practical (the owner's call)."""
@@ -217,6 +258,7 @@ def _cost_orders(sold, months, notes, market):
              for o in sold if o["cost"] is not None]
     avg_new = sum(known) / len(known) if known else None
     notes["avg_new_unit"] = round(avg_new, 2) if avg_new is not None else None
+    notes["made_by_nancy"] = 0
 
     for o in sold:
         m = months.setdefault(o["ym"], _blank())
@@ -239,6 +281,8 @@ def _cost_orders(sold, months, notes, market):
                 add("bank", o["cost"] * (USD_INR - market))
             else:
                 add("parts", o["cost"])
+        elif o["maker"] == "nancy":
+            notes["made_by_nancy"] += 1
         elif avg_new is not None:
             est = avg_new * o["qty"]
             add("parts", est)
@@ -273,6 +317,7 @@ def compute(db_path=DB, suppliers_path=SUPPLIERS_DB, market=DEFAULT_MARKET, toda
     with no gaps, from the first month anything happened through this month."""
     months = {}
     notes = {"unpriced_orders": 0, "invoices_without_inr": 0, "uncosted_orders": 0,
+             "airtable_unpriced": 0, "airtable_before_records": 0,
              "market_rate": market, "gst_rate": GST_RATE}
     errors = []
     sold = []
@@ -280,7 +325,11 @@ def compute(db_path=DB, suppliers_path=SUPPLIERS_DB, market=DEFAULT_MARKET, toda
         sold = _sold_orders(db_path, notes)
     except sqlite3.Error as e:
         errors.append(f"orders: {e}")
-    first_ym = min((o["ym"] for o in sold), default=None)
+    try:
+        sold += _airtable_orders(notes)
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        errors.append(f"airtable orders: {e}")
+    first_ym = min([o["ym"] for o in sold] + [RECORDS_BEGIN])
     notes["first_month"] = first_ym
     try:
         _invoices(suppliers_path, months, notes, market, first_ym)
@@ -437,7 +486,7 @@ PAGE_JS = r"""
       Object.keys(m.exp||{}).forEach(function(c){o.exp[c]=(o.exp[c]||0)+m.exp[c];});});
     return out;
   }
-  function chanName(k){return k==='website'?'Website':(k?k.charAt(0).toUpperCase()+k.slice(1):'No source set');}
+  function chanName(k){return k==='website'?'Website':k==='cc'?'CC':(k?k.charAt(0).toUpperCase()+k.slice(1):'No source set');}
 
   function row(label,ms,f,opt){
     opt=opt||{};
@@ -456,6 +505,8 @@ PAGE_JS = r"""
   function render(){
     var all=D.months, sel=picked(all), ms=grouped(sel.map(view)), cats=D.categories, chan=!!V.ch;
     var warn=[];
+    if(D.notes.airtable_unpriced) warn.push(D.notes.airtable_unpriced+' Airtable order(s) have no selling price and are not in revenue.');
+    if(D.notes.airtable_before_records) warn.push(D.notes.airtable_before_records+' Airtable order(s) entered before '+monthLabel(D.notes.first_month)+' are left out, like the supplier bills from then.');
     if(D.notes.unpriced_orders) warn.push(D.notes.unpriced_orders+' order(s) have no price and are not in revenue — add the price on the order form.');
     if(D.notes.invoices_without_inr) warn.push(D.notes.invoices_without_inr+' supplier invoice(s) have no rupee amount yet, so their bank cost is missing.');
     if(D.notes.uncosted_orders) warn.push(D.notes.uncosted_orders+' order(s) carry no cost at all — there is no supplier cost and nothing to average from yet.');
@@ -492,7 +543,7 @@ PAGE_JS = r"""
     h+=row('Revenue',ms,function(m){return m.revenue;},{cls:'tot'});
     if(!chan){
       h+=row('Website',ms,function(m){return m.rev_web;},{cls:'sub'});
-      h+=row('Direct (form, WhatsApp, Instagram)',ms,function(m){return m.rev_direct;},{cls:'sub'});
+      h+=row('Direct (form, WhatsApp, Instagram, Airtable list)',ms,function(m){return m.rev_direct;},{cls:'sub'});
     }
     h+='<tr class="pct"><td>Orders</td>'+ms.map(function(m){return '<td class="n num">'+m.orders+'</td>';}).join('')+
       '<td class="n num sum">'+orders+'</td></tr>';
@@ -523,6 +574,7 @@ PAGE_JS = r"""
     $('stmt').innerHTML=h+'</tbody></table>';
     var n=D.notes, est=sum(ms,function(m){return m.est_orders;}), basis=[];
     if(est) basis.push(est+' of the '+orders+' order(s) shown have no build bill yet, so they use '+inr(n.avg_new_unit)+' a watch, the average of the builds already billed. The real figure replaces it when the bill is entered.');
+    if(n.airtable_orders) basis.push(n.airtable_orders+' sale(s) from March to May 2026 come from the Airtable order list (copied '+(n.airtable_pulled_at||'')+'); '+(n.made_by_nancy||0)+' of them were made by Nancy, so her bills are their cost and no average is added.');
     $('basis').textContent=basis.join(' ');
     var sc=$('stmt');sc.scrollLeft=sc.scrollWidth;
     renderExpenses();
