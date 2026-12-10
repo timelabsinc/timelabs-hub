@@ -91,6 +91,12 @@ PARTNER_COLUMNS = {
     "partner_note": "Partner Note",
 }
 
+AIRTABLE_LEDGER_TAB = "Old Airtable Ledger"
+AIRTABLE_LEDGER_HEADERS = [
+    "Airtable Table", "Txn ID", "Date", "Description", "Category", "Amount (INR)",
+    "Amount (USD)", "Paid From", "Person", "In The P&L",
+]
+
 ORDERS_MASTER_HEADERS = [
     "Order #", "Logged", "Status", "Source", "Customer", "Phone", "Email",
     "Full Address", "Pincode", "Product", "Qty", "Order Value (INR)",
@@ -1122,13 +1128,28 @@ def _operation_rows(conn):
             "Last Order Shown": (group["last"] or "")[:16],
             "Data Completeness": "; ".join(completeness) or "Complete",
         }))
-    return {
+    tabs = {
         "Orders Master": (ORDERS_MASTER_HEADERS, orders_rows),
         "Order Items": (ORDER_ITEMS_HEADERS, item_rows),
         "Supplier Spend": (SUPPLIER_SPEND_HEADERS, supplier_rows),
         "Shipping Control": (SHIPPING_CONTROL_HEADERS, parcel_rows),
         "Customers": (OPERATIONS_CUSTOMERS_HEADERS, customer_rows),
     }
+    # Airtable's Expenses / Transactions / Partner Balance, moved in on
+    # 2026-12-10 (airtable_ledger_import.py). A fixed record, so Airtable can
+    # go; the rows counted in the P&L also sit in `expenses`.
+    if _columns(conn, "airtable_ledger"):
+        tabs[AIRTABLE_LEDGER_TAB] = (AIRTABLE_LEDGER_HEADERS, [
+            google_api.row_for(AIRTABLE_LEDGER_HEADERS, {
+                "Airtable Table": r["source_table"], "Txn ID": r["txn_id"] or "",
+                "Date": r["dated"] or "", "Description": r["description"] or "",
+                "Category": r["category"] or "", "Amount (INR)": r["amount_inr"],
+                "Amount (USD)": r["amount_usd"], "Paid From": r["paid_from"] or "",
+                "Person": r["person"] or "", "In The P&L": r["in_pnl"] or ""})
+            for r in conn.execute(
+                "SELECT * FROM airtable_ledger ORDER BY source_table DESC, "
+                "COALESCE(dated,'9999'), txn_id")])
+    return tabs
 
 
 def _replace_managed_tab(access, sid, title, headers, rows, currency_headers=()):
@@ -1198,6 +1219,7 @@ def sync_operations_master(access, db_path=DB):
         "Shipping Control": tuple(h for h in SHIPPING_CONTROL_HEADERS if "(INR)" in h),
         "Customers": tuple(
             h for h in OPERATIONS_CUSTOMERS_HEADERS if "(INR)" in h),
+        AIRTABLE_LEDGER_TAB: ("Amount (INR)",),
     }
     with google_api.sheet_mutation_lock():
         for title, (headers, rows) in tabs.items():

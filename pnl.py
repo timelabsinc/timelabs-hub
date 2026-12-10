@@ -291,7 +291,7 @@ def _cost_orders(sold, months, notes, market):
             notes["uncosted_orders"] += 1
 
 
-def _expenses(db_path, months):
+def _expenses(db_path, months, notes=None, first_ym=None):
     conn = sqlite3.connect(db_path, timeout=5)
     conn.row_factory = sqlite3.Row
     try:
@@ -305,6 +305,12 @@ def _expenses(db_path, months):
     for r in rows:
         ym = (r["spent_on"] or "")[:7]
         if len(ym) != 7:
+            continue
+        if first_ym and ym < first_ym and notes is not None:
+            # Like the supplier bills: order records begin at first_ym, so
+            # earlier spend is reported, not charged to a month with no sales.
+            notes["expenses_before_records"] = round(
+                notes.get("expenses_before_records", 0) + float(r["amount_inr"] or 0), 2)
             continue
         key = r["category"] if r["category"] in CATEGORY_KEYS else "other"
         months.setdefault(ym, _blank())["exp"][key] += float(r["amount_inr"] or 0)
@@ -333,7 +339,7 @@ def compute(db_path=DB, suppliers_path=SUPPLIERS_DB, market=DEFAULT_MARKET, toda
     _cost_orders(sold, months, notes, market)
     expenses = []
     try:
-        expenses = _expenses(db_path, months)
+        expenses = _expenses(db_path, months, notes, first_ym)
     except sqlite3.Error as e:
         errors.append(f"expenses: {e}")
 
@@ -505,6 +511,7 @@ PAGE_JS = r"""
     if(D.notes.unpriced_orders) warn.push(D.notes.unpriced_orders+' order(s) have no price and are not in revenue — add the price on the order form.');
     if(D.notes.invoices_without_inr) warn.push(D.notes.invoices_without_inr+' supplier invoice(s) have no rupee amount yet, so their bank cost is missing.');
     if(D.notes.uncosted_orders) warn.push(D.notes.uncosted_orders+' order(s) carry no cost at all — there is no supplier cost and nothing to average from yet.');
+    if(D.notes.expenses_before_records) warn.push(inr(D.notes.expenses_before_records)+' of expenses dated before '+(D.notes.first_month?monthLabel(D.notes.first_month):'the first sale')+' is not in this statement, for the same reason as the early bills.');
     if(D.notes.bills_before_records) warn.push(inr(D.notes.bills_before_records)+' of China supplier bills dated before '+(D.notes.first_month?monthLabel(D.notes.first_month):'the first sale')+' is not in this statement: order records only begin then, so the sales those bills paid for are not here either.');
     if(D.errors&&D.errors.length) warn.push('Some data could not be read: '+D.errors.join('; '));
     $('warn').innerHTML=warn.map(function(w){return '<div class="pnl-warn">'+esc(w)+'</div>';}).join('');
