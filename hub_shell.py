@@ -1014,6 +1014,199 @@ ORDERS_CSS = r"""
   .sell-row{grid-template-columns:1fr 60px 40px;}
   .sell-rev{display:none;}
 }
+/* Home > Orders: filter chips + sort. Own class names on purpose: .src
+   already carries two unrelated rules in this stylesheet. */
+.ofbar{display:flex;flex-direction:column;gap:8px;margin-top:12px;}
+.ochips{display:flex;flex-wrap:wrap;gap:6px;}
+.ochips:empty{display:none;}
+.ochip{border:1px solid var(--border);background:var(--card);color:var(--body);border-radius:999px;
+  padding:6px 12px;font-size:12.5px;font-weight:600;line-height:1.2;cursor:pointer;
+  transition:border-color .15s,background .15s,color .15s;}
+.ochip:hover{border-color:var(--border-2);color:var(--ink);}
+.ochip.on{background:var(--accent-bg);border-color:var(--accent);color:var(--accent);}
+@media (pointer:coarse){.ochip{min-height:38px;}}
+.osort{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}
+.osort label{font-size:12px;font-weight:650;color:var(--muted);}
+.osort select{font-size:13px;color:var(--ink);background:var(--card);border:1px solid var(--border);
+  border-radius:var(--r-s);padding:7px 10px;min-height:36px;cursor:pointer;}
+.osort select:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-bg);}
+.ocount{font-size:12px;color:var(--muted);}
+.opay{display:block;font-size:11.5px;color:var(--muted);margin-top:2px;}
+#tab-orders .pill.stock{color:var(--accent);background:var(--accent-bg);border-color:transparent;}
+#tab-orders th.sortable{cursor:pointer;user-select:none;white-space:nowrap;}
+#tab-orders th.sortable:hover{color:var(--ink);}
+#tab-orders th.sortable .arr{opacity:.4;margin-left:3px;}
+#tab-orders th.sortable.on .arr{opacity:1;color:var(--accent);}
+#tab-orders tbody tr[hidden]{display:none;}
+"""
+
+# ---------------------------------------------------------------------------
+# Order sorting, shared by Home's Orders tab and the order form's Orders tab
+# so the two lists can never disagree about what a sort means. A value is
+# "key:dir" — dir 1 ascending, -1 descending.
+# ---------------------------------------------------------------------------
+ORDER_SORTS = [
+    ("when:-1", "Newest first"), ("when:1", "Oldest first"),
+    ("move:-1", "Recently updated"), ("move:1", "Longest without an update"),
+    ("value:-1", "Highest value"), ("value:1", "Lowest value"),
+    ("customer:1", "Customer A–Z"), ("customer:-1", "Customer Z–A"),
+    ("product:1", "Product A–Z"), ("product:-1", "Product Z–A"),
+    ("stage:1", "Stage: new → delivered"), ("stage:-1", "Stage: delivered → new"),
+]
+
+
+def order_sort_options(with_move=False):
+    """The <option>s for an order list's Sort select. Home leaves out the
+    last-movement sorts: its rows don't carry movement history."""
+    return "".join(f'<option value="{v}">{html.escape(label)}</option>'
+                   for v, label in ORDER_SORTS if with_move or not v.startswith("move:"))
+
+
+ORDER_SORT_JS = r"""
+/* Records are {when, move, value, customer, product, stage, id}. Blank
+   values sink to the bottom in either direction — "Lowest value" shouldn't
+   open on a wall of stock builds that have no price. Ties: newest first. */
+function orderSortFn(spec){
+  var p=String(spec||'when:-1').split(':'), k=p[0], d=(p[1]==='1')?1:-1;
+  function blank(v){return v===''||v===null||v===undefined||(typeof v==='number'&&isNaN(v));}
+  return function(a,b){
+    var x=a[k], y=b[k], bx=blank(x), by=blank(y);
+    if(bx!==by)return bx?1:-1;
+    if(!bx){
+      var c=(typeof x==='number'&&typeof y==='number')?x-y:
+        String(x).localeCompare(String(y),undefined,{sensitivity:'base',numeric:true});
+      if(c)return c*d;
+    }
+    return String(b.when||'').localeCompare(String(a.when||''))||((b.id||0)-(a.id||0));
+  };
+}
+/* A header click: the same column flips direction; a new column starts the
+   natural way round — dates and money high-first, names and stages A-first. */
+function orderSortNext(cur,key){
+  var p=String(cur||'').split(':');
+  if(p[0]===key)return key+':'+(p[1]==='1'?'-1':'1');
+  return key+':'+((key==='when'||key==='value'||key==='move')?'-1':'1');
+}
+"""
+
+ORDERS_JS = r"""
+/* Home > Orders: filter chips + sort over the server-rendered rows. Rows
+   carry raw values in data-* (ISO time, plain number, pipeline index), so
+   sorting never parses formatted cell text. Chips hide rows with the hidden
+   attribute and leave .srch-hidden to the page-wide search box — a row
+   shows only when both let it through. */
+(function(){
+  var SORT_KEY='labs.home.ordersort';
+  function esc(s){var d=document.createElement('div');d.textContent=s==null?'':s;return d.innerHTML;}
+  function init(){
+    var sel=document.getElementById('ord-sort');
+    var tbody=document.querySelector('#tab-orders tbody');
+    if(!sel||!tbody)return;
+    var stBox=document.getElementById('ord-status'), srcBox=document.getElementById('ord-source');
+    var cnt=document.getElementById('ord-count'), q=document.getElementById('q');
+    var heads=document.querySelectorAll('#tab-orders th[data-sk]');
+    var recs=Array.prototype.map.call(tbody.querySelectorAll('tr[data-when]'),function(tr){
+      var d=tr.dataset;
+      return {tr:tr, when:d.when||'', value:d.value===''?'':+d.value,
+        customer:d.customer||'', product:d.product||'',
+        stage:(d.stage===''||d.stage==null)?'':+d.stage,
+        status:d.status||'', source:d.source||'', srclabel:d.srclabel||d.source||''};
+    });
+    var stF='', srcF='';
+    try{
+      var saved=localStorage.getItem(SORT_KEY);
+      if(saved&&sel.querySelector('option[value="'+saved+'"]'))sel.value=saved;
+    }catch(e){}
+
+    function textOk(r){return !r.tr.classList.contains('srch-hidden');}
+    function passes(r,skip){
+      if(skip!=='status'&&stF&&r.status!==stF)return false;
+      if(skip!=='source'&&srcF&&r.source!==srcF)return false;
+      return true;
+    }
+    function chip(label,n,on,attr,val){
+      return '<button type="button" class="ochip'+(on?' on':'')+'" aria-pressed="'+on+'" '+
+        attr+'="'+esc(val)+'">'+esc(label)+' ('+n+')</button>';
+    }
+    /* Each row of chips counts with its own filter lifted, so picking one
+       stage doesn't zero the others. A row with a single value to offer is
+       left out — a filter that can only ever show everything isn't one. */
+    function drawChips(){
+      var st={}, src={};
+      recs.forEach(function(r){
+        if(!textOk(r))return;
+        if(passes(r,'status'))(st[r.status]||(st[r.status]={n:0,stage:r.stage})).n++;
+        if(passes(r,'source'))(src[r.source]||(src[r.source]={n:0,label:r.srclabel})).n++;
+      });
+      /* a picked chip stays on screen at 0, so it can always be un-picked */
+      recs.forEach(function(r){
+        if(stF&&r.status===stF&&!st[stF])st[stF]={n:0,stage:r.stage};
+        if(srcF&&r.source===srcF&&!src[srcF])src[srcF]={n:0,label:r.srclabel};
+      });
+      var sk=Object.keys(st).sort(function(a,b){
+        var x=st[a].stage, y=st[b].stage;
+        if((x==='')!==(y===''))return x===''?1:-1;
+        return (x===''?0:x-y)||a.localeCompare(b);
+      });
+      var ck=Object.keys(src).sort(function(a,b){return src[b].n-src[a].n||a.localeCompare(b);});
+      stBox.innerHTML=(sk.length>1||stF)?sk.map(function(k){
+        return chip(k,st[k].n,k===stF,'data-st',k);}).join(''):'';
+      var h=(ck.length>1||srcF)?ck.map(function(k){
+        return chip(src[k].label,src[k].n,k===srcF,'data-src',k);}).join(''):'';
+      if(stF||srcF)h+='<button type="button" class="ochip" data-clear>Clear filters</button>';
+      srcBox.innerHTML=h;
+    }
+    function drawCount(){
+      var vis=recs.filter(function(r){return !r.tr.hidden&&textOk(r);}).length;
+      var active=stF||srcF||(q&&q.value.trim());
+      cnt.textContent=!active?'':vis?('Showing '+vis+' of '+recs.length):'No orders match these filters';
+    }
+    function drawHeads(){
+      var p=sel.value.split(':');
+      Array.prototype.forEach.call(heads,function(th){
+        var on=th.dataset.sk===p[0], a=th.querySelector('.arr');
+        th.classList.toggle('on',on);
+        if(a)a.textContent=on?(p[1]==='1'?'↑':'↓'):'↕';
+        th.setAttribute('aria-sort',on?(p[1]==='1'?'ascending':'descending'):'none');
+      });
+    }
+    function resort(){
+      var cmp=orderSortFn(sel.value);
+      recs.sort(cmp).forEach(function(r){tbody.appendChild(r.tr);});
+      drawHeads();
+    }
+    function refilter(){
+      recs.forEach(function(r){r.tr.hidden=!passes(r);});
+      drawChips();drawCount();
+    }
+    function setSort(v){
+      sel.value=v;
+      try{localStorage.setItem(SORT_KEY,v);}catch(e){}
+      resort();
+    }
+
+    sel.addEventListener('change',function(){setSort(sel.value);});
+    Array.prototype.forEach.call(heads,function(th){
+      th.addEventListener('click',function(){setSort(orderSortNext(sel.value,th.dataset.sk));});
+    });
+    stBox.addEventListener('click',function(e){
+      var b=e.target.closest('[data-st]');if(!b)return;
+      stF=(stF===b.dataset.st)?'':b.dataset.st;refilter();
+    });
+    srcBox.addEventListener('click',function(e){
+      var b=e.target.closest('button');if(!b)return;
+      if(b.hasAttribute('data-clear')){stF='';srcF='';}
+      else if(b.hasAttribute('data-src')){srcF=(srcF===b.dataset.src)?'':b.dataset.src;}
+      refilter();
+    });
+    /* the page-wide search has already re-marked rows by the time this runs
+       (its listener was added first) — just recount */
+    if(q)q.addEventListener('input',function(){drawChips();drawCount();});
+    resort();refilter();
+  }
+  if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',init);
+  else init();
+})();
 """
 
 RTE_CSS = r"""
@@ -1082,7 +1275,7 @@ window.LabsRTE=(function(){
 # Wire the assistant + editor styles into every generated page.
 HUB_STYLE = HUB_STYLE + ASSIST_CSS + RTE_CSS + ORDERS_CSS
 WHOAMI_JS = WHOAMI_JS + "\n" + ASSIST_JS
-HUB_SCRIPT = HUB_SCRIPT + "\n" + ASSIST_JS
+HUB_SCRIPT = HUB_SCRIPT + "\n" + ASSIST_JS + "\n" + ORDER_SORT_JS + "\n" + ORDERS_JS
 
 
 KEY_PANEL = """

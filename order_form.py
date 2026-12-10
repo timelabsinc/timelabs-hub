@@ -29,7 +29,8 @@ import sys
 import time
 
 sys.path.insert(0, "/root/ops-dashboard")
-from hub_shell import HUB_STYLE, _appnav, hub_header, hub_footer, WHOAMI_JS
+from hub_shell import (HUB_STYLE, _appnav, hub_header, hub_footer, WHOAMI_JS,
+                       ORDER_SORT_JS, order_sort_options)
 
 OUT = "/var/www/ops/order-form.html"
 
@@ -306,6 +307,11 @@ OF_CSS = r"""
 
   /* orders — search + filter chips */
   .ofilters{display:flex;flex-direction:column;gap:10px;margin:0 0 14px;}
+  /* search and sort share a row; sort drops under search on a phone */
+  .oqrow{display:flex;gap:10px;flex-wrap:wrap;align-items:center;}
+  .oqrow #o-q{flex:1 1 240px;width:auto;min-width:0;}
+  .oqrow #o-sort{flex:0 1 auto;width:auto;max-width:100%;}
+  @media(max-width:600px){.oqrow #o-sort{flex:1 1 100%;}}
 
   /* orders — the "where is it?" timeline row */
   .tlrow>td{background:var(--card-2);}
@@ -723,6 +729,45 @@ function stClass(s){return String(s||'').replace(/[^a-z]/gi,'');}
    the Google Sheet or a message to the supplier. */
 var odRows=[], odQ='', odStatus='', odSource='', odStuck=false, odTL={};
 
+/* Sort. The options and the comparator (orderSortFn / orderSortNext) come
+   from hub_shell's ORDER_SORT_JS — the same ones Home's Orders tab uses, so
+   "Highest value" can't mean one thing here and another there. The choice
+   sticks per device. */
+var ODSORT_KEY='labs.orders.sort', odSortSel=$('o-sort');
+var odSort=(function(){
+  try{
+    var v=localStorage.getItem(ODSORT_KEY);
+    if(v&&odSortSel&&odSortSel.querySelector('option[value="'+v+'"]'))return v;
+  }catch(e){}
+  return 'when:-1';
+})();
+function odTime(s){return String(s||'').replace('T',' ').slice(0,16);}
+/* value = what the order is worth (price is per unit); no price → blank,
+   which the comparator always sinks to the bottom */
+function sortRec(o){
+  var p=parseFloat(o.price_inr), st=STATUSES_LIST.indexOf(String(o.status||'new'));
+  return {o:o, id:o.id, when:odTime(o.received_at), move:odTime(o.last_move||o.received_at),
+    value:p?p*(+o.quantity||1):'', customer:String(o.customer_name||'').trim(),
+    product:String(o.product||'').trim(), stage:st<0?'':st};
+}
+function odTh(key,label){
+  var p=odSort.split(':'), on=p[0]===key, up=p[1]==='1';
+  return '<th class="sortable'+(on?' on':'')+'" data-sk="'+key+'" aria-sort="'+
+    (on?(up?'ascending':'descending'):'none')+'">'+label+' <span class="arr">'+
+    (on?(up?'&#8593;':'&#8595;'):'&#8597;')+'</span></th>';
+}
+function setOdSort(v){
+  odSort=v;if(odSortSel)odSortSel.value=v;
+  try{localStorage.setItem(ODSORT_KEY,v);}catch(e){}
+  renderOrders();
+}
+/* guarded, like the search box below: a page that reuses this script
+   without the Orders tab must still log orders */
+if(odSortSel){
+  odSortSel.value=odSort;
+  odSortSel.addEventListener('change',function(){setOdSort(this.value);});
+}
+
 function isStuck(o){
   var s=String(o.status||'new');
   if(s==='delivered'||s==='cancelled'||s==='shipped')return false;
@@ -755,15 +800,15 @@ function renderOrderChips(){
   var h=STATUSES_LIST.map(function(s){
     var n=counts[s]||0;
     if(!n&&odStatus!==s)return '';
-    return '<button class="src'+(odStatus===s?' on':'')+'" data-st="'+esc(s)+'">'+esc(s)+' ('+n+')</button>';
+    return '<button class="src'+(odStatus===s?' on':'')+'" aria-pressed="'+(odStatus===s)+'" data-st="'+esc(s)+'">'+esc(s)+' ('+n+')</button>';
   }).join('');
-  if(nStuck||odStuck)h+='<button class="src'+(odStuck?' on':'')+'" data-stuck>stuck &gt;7d ('+nStuck+')</button>';
+  if(nStuck||odStuck)h+='<button class="src'+(odStuck?' on':'')+'" aria-pressed="'+odStuck+'" data-stuck>stuck &gt;7d ('+nStuck+')</button>';
   $('o-status').innerHTML=h;
   var sc={};
   odRows.filter(function(o){return odMatches(o,'source');})
     .forEach(function(o){var s=String(o.source||'');if(s)sc[s]=(sc[s]||0)+1;});
   var eh=Object.keys(sc).sort().map(function(s){
-    return '<button class="src'+(odSource===s?' on':'')+'" data-src="'+esc(s)+'">'+esc(s)+' ('+sc[s]+')</button>';
+    return '<button class="src'+(odSource===s?' on':'')+'" aria-pressed="'+(odSource===s)+'" data-src="'+esc(s)+'">'+esc(s)+' ('+sc[s]+')</button>';
   }).join('');
   if(odActive())eh+='<button class="src" data-clear>clear</button>';
   $('o-extra').innerHTML=eh;
@@ -866,15 +911,17 @@ async function loadOrders(){
 }
 function renderOrders(){
   renderOrderChips();
-  var shown=odRows.filter(function(o){return odMatches(o);});
+  var shown=odRows.filter(function(o){return odMatches(o);})
+    .map(sortRec).sort(orderSortFn(odSort)).map(function(r){return r.o;});
   $('o-count').textContent=odActive()?shown.length+' of '+odRows.length:'';
   if(!odRows.length){$('list').innerHTML='<div class="empty">No orders yet — the first one you save shows up here.</div>';return;}
   if(!shown.length){$('list').innerHTML='<div class="empty">No orders match — try clearing the filters.</div>';return;}
   $('list').innerHTML='<table class="dt"><thead><tr>'+
-      '<th>#</th><th>Logged</th><th>Source</th><th>Customer</th><th>Ship to</th><th>Product</th>'+
-      '<th>Qty</th><th>Price</th><th>Status</th><th>Photos</th><th></th></tr></thead><tbody>'+
+      '<th>#</th>'+odTh('when','Logged')+'<th>Source</th>'+odTh('customer','Customer')+
+      '<th>Ship to</th>'+odTh('product','Product')+'<th>Qty</th>'+odTh('value','Price')+
+      odTh('stage','Status')+'<th>Photos</th><th></th></tr></thead><tbody>'+
       shown.map(function(o){
-        var st=String(o.status||'new'), spec=specOf(o);
+        var st=String(o.status||'new'), spec=specOf(o), qn=+o.quantity||1, pr=parseFloat(o.price_inr);
         return '<tr>'+
           '<td data-l="Order" class="o-num">#'+o.id+
             (o.ref_code?'<div class="o-sub">was '+esc(o.ref_code)+'</div>':'')+'</td>'+
@@ -892,7 +939,10 @@ function renderOrders(){
             (spec?'<div class="o-sub">'+esc(spec)+'</div>':'')+
             (o.notes?'<div class="o-sub">'+esc(o.notes)+'</div>':'')+'</td>'+
           '<td data-l="Qty" class="o-num">'+(o.quantity||1)+'</td>'+
-          '<td data-l="Price" class="o-num">'+esc(money(o.price_inr))+'</td>'+
+          '<td data-l="Price" class="o-num">'+esc(money(o.price_inr))+
+            /* price is per unit; show the order's worth too, which is what
+               the value sort orders by */
+            (qn>1&&pr?'<div class="o-sub">'+esc(money(pr*qn))+' total</div>':'')+'</td>'+
           '<td data-l="Status"><select class="pill-select '+stClass(st)+'" data-id="'+o.id+'">'+
             STATUSES_LIST.map(function(s){return '<option value="'+esc(s)+'"'+(s===st?' selected':'')+'>'+esc(s)+'</option>';}).join('')+
             '</select>'+
@@ -942,9 +992,14 @@ function renderOrders(){
     $('list').querySelectorAll('[data-tl]').forEach(function(b){
       b.onclick=function(){toggleTimeline(b);};
     });
+    /* desktop shortcut — on a phone the header row is hidden and the
+       Sort select does the job */
+    $('list').querySelectorAll('th[data-sk]').forEach(function(th){
+      th.onclick=function(){setOdSort(orderSortNext(odSort,th.dataset.sk));};
+    });
 }
 var odT;
-$('o-q').addEventListener('input',function(){
+if($('o-q'))$('o-q').addEventListener('input',function(){
   clearTimeout(odT);var v=this.value;
   odT=setTimeout(function(){odQ=v.trim().toLowerCase();renderOrders();},140);
 });
@@ -1340,8 +1395,11 @@ def build():
         <div class="sec-head"><h2>Orders</h2><span class="o-sub" id="o-count"></span><span class="sp"></span>
           <a id="sheet-link" href="#" target="_blank" rel="noopener" style="display:none">Open the sheet &#8599;</a></div>
         <div class="ofilters">
-          <input id="o-q" class="pin" type="search" placeholder="Search name, phone, product, #id, tracking"
-            aria-label="Search all orders" autocomplete="off">
+          <div class="oqrow">
+            <input id="o-q" class="pin" type="search" placeholder="Search name, phone, product, #id, tracking"
+              aria-label="Search all orders" autocomplete="off">
+            <select id="o-sort" class="pin" aria-label="Sort orders">{order_sort_options(with_move=True)}</select>
+          </div>
           <div class="srcs" id="o-status"></div>
           <div class="srcs" id="o-extra"></div>
         </div>
@@ -1368,6 +1426,7 @@ def build():
 
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 <script>{OF_JS}
+{ORDER_SORT_JS}
 {WHOAMI_JS}
 </script>
 </body></html>"""

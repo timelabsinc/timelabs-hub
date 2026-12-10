@@ -24,8 +24,11 @@ USD_INR_EFFECTIVE = 100.0
 sys.path.insert(0, "/root/ops-dashboard")
 from hub_shell import (  # the Hub/Face "Meridian" shell + chart engine
     page, source_chip, _refund_pct, kpi_card, stat_pill, svg_revenue_chart,
-    verdict_banner,
+    verdict_banner, order_sort_options,
 )
+# The order pipeline, in order — the same list the order form and the server
+# use, so "Stage: new → delivered" sorts identically on every page.
+from order_form import STATUSES as ORDER_STAGES
 
 ENV_PATH = "/root/ops-dashboard/.env"
 OUT_PATH = "/var/www/ops/index.html"
@@ -244,16 +247,28 @@ def fetch_action_plan():
         return [], 0
 
 
-def fetch_logged_orders(limit=60):
-    """Orders logged into hermes.db — the order form and WhatsApp capture.
+# Home lists every order in the window, up to this many (the totals are taken
+# over the same rows); the note under the totals says so when the cap bites.
+ORDERS_CAP = 300
+
+
+def fetch_logged_orders(limit=ORDERS_CAP):
+    """Orders logged into hermes.db — the order form, WhatsApp capture, and
+    storefront orders copied in by shopify_order_sync.
     `source` is stored on the row; when it's blank we infer it (a WhatsApp
     capture always carries a chat_id/sender_number, a form paste never does)."""
     import sqlite3
     try:
         conn = sqlite3.connect(DB_PATH)
+        # The columns added after the table was born are read only if they
+        # exist, so a database the server hasn't migrated yet still lists its
+        # orders instead of none.
+        have = {r[1] for r in conn.execute("PRAGMA table_info(orders)")}
+        late = ", ".join(c if c in have else f"NULL AS {c}"
+                         for c in ("shopify_name", "is_stock", "financial_status"))
         rows = conn.execute(
             "SELECT received_at, customer_name, product, price_inr, quantity, status, "
-            "source, sender_number, chat_id, id FROM orders "
+            f"source, sender_number, chat_id, id, {late} FROM orders "
             f"WHERE received_at >= date('now', '-{LOOKBACK_DAYS} days') "
             "ORDER BY id DESC LIMIT ?", (limit,)
         ).fetchall()
@@ -266,13 +281,35 @@ def fetch_logged_orders(limit=60):
         src = (r[6] or "").strip().lower()
         if src in ("", "none"):
             src = "whatsapp" if (r[7] or r[8]) else "form"
-        out.append({"when": (r[0] or "")[:16], "customer": r[1] or "—",
-                    "product": r[2] or "—", "amount": float(r[3] or 0),
-                    "qty": int(r[4] or 1), "status": (r[5] or "new").lower(),
+        qty = int(r[4] or 1)
+        out.append({"when": (r[0] or "")[:16].replace("T", " "),
+                    "customer": r[1] or "—", "product": r[2] or "—",
+                    # price_inr is per unit everywhere (see shopify_order_sync)
+                    "amount": float(r[3] or 0) * qty, "qty": qty,
+                    "status": (r[5] or "new").lower(),
                     # id is what lets shipment costs be looked up for exactly
                     # the orders on screen
-                    "source": src, "ref": "", "id": r[9]})
+                    "source": src, "ref": r[10] or "", "id": r[9],
+                    # a build for our own shelf — listed, never counted as a sale
+                    "stock": bool(r[11]),
+                    "pay": (r[12] or "").lower()})
     return out
+
+
+def _synced_shopify_names():
+    """Every storefront order number already copied into hermes.db, whatever
+    its date. Fails soft to an empty set: worst case is a duplicate row on
+    screen, never a missing one."""
+    import sqlite3
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        names = {r[0] for r in conn.execute(
+            "SELECT shopify_name FROM orders WHERE COALESCE(shopify_name, '') != ''")}
+        conn.close()
+        return names
+    except Exception as e:
+        print(f"[orders] synced names: {e}", file=sys.stderr)
+        return set()
 
 
 def fetch_shopify_orders(limit=30):
@@ -284,7 +321,7 @@ def fetch_shopify_orders(limit=30):
         if not shopify_api.configured():
             return []
         q = """query($n: Int!) { orders(first: $n, sortKey: CREATED_AT, reverse: true) {
-                 nodes { name createdAt displayFinancialStatus
+                 nodes { name createdAt displayFinancialStatus test
                          totalPriceSet { shopMoney { amount } }
                          customer { displayName }
                          lineItems(first: 5) { nodes { title quantity } } } } }"""
@@ -294,6 +331,8 @@ def fetch_shopify_orders(limit=30):
         return []
     out = []
     for n in nodes:
+        if n.get("test"):
+            continue  # Shopify's own test transactions — the sync drops these too
         li = (n.get("lineItems") or {}).get("nodes") or []
         title = li[0]["title"] if li else "—"
         if len(li) > 1:
@@ -311,9 +350,24 @@ def fetch_shopify_orders(limit=30):
     return out
 
 
-def fetch_orders(limit=40):
-    """Every order, whatever door it came through, newest first."""
-    merged = fetch_logged_orders() + fetch_shopify_orders()
+def fetch_orders(limit=ORDERS_CAP):
+    """Every order, whatever door it came through, newest first — each once.
+
+    Storefront orders reach hermes.db through shopify_order_sync (every five
+    minutes), so most of them are already in the logged list. The live
+    Shopify call only fills the gap since the last sync: an order it returns
+    whose number is already in hermes.db is that same order again and is
+    dropped (before this, every website order was listed — and counted in
+    the totals — twice). A not-yet-synced order shows as "new", the stage the
+    sync will give it, with its payment state kept alongside.
+    """
+    logged = fetch_logged_orders(limit)
+    synced = _synced_shopify_names() | {o["ref"] for o in logged if o["ref"]}
+    since = (datetime.datetime.now(datetime.timezone.utc)
+             - datetime.timedelta(days=LOOKBACK_DAYS)).strftime("%Y-%m-%d")
+    fresh = [dict(o, status="new", pay=o["status"]) for o in fetch_shopify_orders()
+             if o["ref"] not in synced and o["when"][:10] >= since]
+    merged = logged + fresh
     merged.sort(key=lambda o: o.get("when") or "", reverse=True)
     return merged[:limit]
 
@@ -325,6 +379,55 @@ SOURCE_LABEL = {"website": "Website", "form": "Order form",
 def order_source_pill(src):
     return (f'<span class="src src-{html.escape(src)}">'
             f'{html.escape(SOURCE_LABEL.get(src, src.title() or "Other"))}</span>')
+
+
+# A storefront order's payment state, worded as the customer's side of it:
+# "paid" on its own already means "we paid the supplier" in the pipeline.
+PAY_NOTE = {"paid": "customer paid", "pending": "payment pending",
+            "authorized": "payment authorised", "partially_paid": "part paid",
+            "partially_refunded": "part refunded", "refunded": "refunded",
+            "voided": "payment voided", "expired": "payment expired"}
+
+
+def order_row(o):
+    """One row of Home's order table. The data-* attributes carry raw values
+    (ISO time, plain rupees, pipeline position) for the tab's filter and sort
+    script, so it never has to parse the formatted cells."""
+    def attr(v):
+        return html.escape(str(v), quote=True)
+    status = o["status"] or "new"
+    stage = ORDER_STAGES.index(status) if status in ORDER_STAGES else ""
+    blank = lambda v: "" if v in ("", "—") else v
+    src_label = SOURCE_LABEL.get(o["source"], o["source"].title() or "Other")
+    pay = o.get("pay") or ""
+    note = PAY_NOTE.get(pay, pay.replace("_", " "))
+    value = f'{o["amount"]:.2f}' if o["amount"] else ""
+    return (
+        f'<tr data-when="{attr(o["when"])}" data-value="{value}" '
+        f'data-customer="{attr(blank(o["customer"]))}" '
+        f'data-product="{attr(blank(o["product"]))}" '
+        f'data-status="{attr(status)}" data-stage="{stage}" '
+        f'data-source="{attr(o["source"])}" data-srclabel="{attr(src_label)}">'
+        f'<td class="num">{html.escape(o["when"])}</td>'
+        f'<td>{order_source_pill(o["source"])}</td>'
+        f'<td>{html.escape(o["customer"])}'
+        + (' <span class="pill stock">stock</span>' if o.get("stock") else "")
+        + (f' <span class="f-meta num">{html.escape(o["ref"])}</span>' if o["ref"] else "")
+        + f'</td><td>{html.escape(o["product"])}</td>'
+        f'<td class="n num">{fmt_inr(o["amount"]) if o["amount"] else "—"}</td>'
+        f'<td class="n num">{o["qty"]}</td>'
+        f'<td>{html.escape(status)}'
+        + (f'<span class="opay">{html.escape(note)}</span>' if note else "")
+        + '</td></tr>')
+
+
+def _sort_th(key, label, cls=""):
+    """A clickable header for Home's order table; the page script keeps the
+    arrows in step with the Sort select. Rendered as the default sort."""
+    on = key == "when"
+    return (f'<th class="{cls + " " if cls else ""}sortable{" on" if on else ""}" '
+            f'data-sk="{key}" aria-sort="{"descending" if on else "none"}">{label}'
+            f'<span class="arr">{"&#8595;" if on else "&#8597;"}</span></th>')
 
 
 def product_analytics(top=8):
@@ -574,23 +677,22 @@ def render(shopify, ga4, meta, generated_at, analysis, findings, plan, plan_done
     )
     orders_html = ""
     if orders:
+        # Builds for our own shelf stay in the list but out of the sales
+        # numbers — same rule as the order form's totals.
+        sales = [o for o in orders if not o.get("stock")]
+        n_stock = len(orders) - len(sales)
         by_src = {}
-        for o in orders:
+        for o in sales:
             by_src[o["source"]] = by_src.get(o["source"], 0) + 1
         mix = " · ".join(f'{SOURCE_LABEL.get(s, s.title())}: <b>{n}</b>'
                          for s, n in sorted(by_src.items(), key=lambda kv: -kv[1]))
-        total_rev = sum(o["amount"] for o in orders)
-        rows = "".join(
-            f'<tr><td class="num">{html.escape(o["when"])}</td>'
-            f'<td>{order_source_pill(o["source"])}</td>'
-            f'<td>{html.escape(o["customer"])}'
-            + (f' <span class="f-meta num">{html.escape(o["ref"])}</span>' if o["ref"] else "")
-            + f'</td><td>{html.escape(o["product"])}</td>'
-            f'<td class="n num">{fmt_inr(o["amount"]) if o["amount"] else "—"}</td>'
-            f'<td class="n num">{o["qty"]}</td>'
-            f'<td>{html.escape(o["status"] or "new")}</td></tr>'
-            for o in orders
-        )
+        total_rev = sum(o["amount"] for o in sales)
+        note_bits = [mix] if mix else []
+        if n_stock:
+            note_bits.append(f'{n_stock} stock build{"s" if n_stock != 1 else ""} (not counted)')
+        note_bits.append(f'last {LOOKBACK_DAYS} days'
+                         + (f' · latest {ORDERS_CAP}' if len(orders) >= ORDERS_CAP else ''))
+        rows = "".join(order_row(o) for o in orders)
         top, slow = product_analytics()
         max_units = max((v["units"] for _, v in top), default=1) or 1
         sell_rows = "".join(
@@ -615,17 +717,24 @@ def render(shopify, ga4, meta, generated_at, analysis, findings, plan, plan_done
         orders_html = (
             '<section><h2>Orders — every source</h2><div class="panel">'
             '<div class="okpis">'
-            f'<div class="okpi"><b>{len(orders)}</b><span>Orders</span></div>'
+            f'<div class="okpi"><b>{len(sales)}</b><span>Orders</span></div>'
             f'<div class="okpi"><b>{fmt_inr(total_rev)}</b><span>Order value</span></div>'
             f'{cost_bit}'
-            f'<div class="okpi"><b>{fmt_inr(total_rev / len(orders)) if orders else "—"}</b>'
+            f'<div class="okpi"><b>{fmt_inr(total_rev / len(sales)) if sales else "—"}</b>'
             f'<span>Average</span></div>'
             '</div>'
-            f'<p class="f-note" style="margin-top:10px">{mix} &nbsp;·&nbsp; '
-            f'last {LOOKBACK_DAYS} days</p></div>'
+            f'<p class="f-note" style="margin-top:10px">{" &nbsp;·&nbsp; ".join(note_bits)}</p>'
+            '<div class="ofbar"><div class="ochips" id="ord-status"></div>'
+            '<div class="ochips" id="ord-source"></div>'
+            '<div class="osort"><label for="ord-sort">Sort</label>'
+            f'<select id="ord-sort">{order_sort_options()}</select>'
+            '<span class="ocount" id="ord-count" aria-live="polite"></span></div></div>'
+            '</div>'
             '<div class="panel tscroll" style="margin-top:10px">'
-            '<table><thead><tr><th>When</th><th>Source</th><th>Customer</th><th>Product</th>'
-            '<th class="n">Value</th><th class="n">Qty</th><th>Status</th></tr></thead>'
+            '<table><thead><tr>' + _sort_th("when", "When") + '<th>Source</th>'
+            + _sort_th("customer", "Customer") + _sort_th("product", "Product")
+            + _sort_th("value", "Value", "n") + '<th class="n">Qty</th>'
+            + _sort_th("stage", "Status") + '</tr></thead>'
             f'<tbody>{rows}</tbody></table></div></section>'
             '<section><h2>What&#8217;s selling</h2><div class="panel">'
             f'{sell_rows}{slow_html}'
